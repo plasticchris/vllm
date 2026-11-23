@@ -13,6 +13,7 @@ def _combine(
     Gate,
     Sink,
     Out,
+    SeqLens,
     T: tl.constexpr,
     H: tl.constexpr,
     D: tl.constexpr,
@@ -22,8 +23,14 @@ def _combine(
     ACTUAL: tl.constexpr,
     GS: tl.constexpr,
     SS: tl.constexpr,
+    ADAPT_MIN: tl.constexpr,
+    LONG: tl.constexpr,
 ):
     row = tl.program_id(0)
+    if ADAPT_MIN:
+        seqlen = tl.load(SeqLens + row // 8)
+        if (seqlen >= ADAPT_MIN) != LONG:
+            return
     head = tl.program_id(1)
     d = tl.arange(0, D)
     out_ptr = Out + (row * H + head) * D + d
@@ -50,7 +57,10 @@ def _combine(
     tl.store(out_ptr, value)
 
 
-def merge_partials(parts, lses, out, gate=None, sinks=None, num_actual_tokens=None):
+def merge_partials(
+    parts, lses, out, gate=None, sinks=None, num_actual_tokens=None,
+    *, adaptive_seq_lens=None, adaptive_min_seq_len=0,
+):
     s, t, h, d = parts.shape
     assert parts.dtype == lses.dtype == torch.float32
     assert parts.is_contiguous() and lses.is_contiguous() and out.is_contiguous()
@@ -62,20 +72,23 @@ def merge_partials(parts, lses, out, gate=None, sinks=None, num_actual_tokens=No
         assert gate.numel() == t * h * d and sinks.numel() == t * h
     actual = t if num_actual_tokens is None else num_actual_tokens
     assert 0 <= actual <= t
-    _combine[(t, h)](
-        parts,
-        lses,
-        parts if gate is None else gate,
-        parts if sinks is None else sinks,
-        out,
-        t,
-        h,
-        d,
-        s,
-        triton.next_power_of_2(s),
-        gated,
-        actual,
-        0 if gate is None else gate.stride(0),
-        0 if sinks is None else sinks.stride(0),
-        num_warps=4,
-    )
+    def launch(active_splits, is_long):
+        _combine[(t, h)](
+            parts, lses,
+            parts if gate is None else gate,
+            parts if sinks is None else sinks,
+            out, parts if adaptive_seq_lens is None else adaptive_seq_lens,
+            t, h, d, active_splits, triton.next_power_of_2(active_splits),
+            gated, actual,
+            0 if gate is None else gate.stride(0),
+            0 if sinks is None else sinks.stride(0),
+            adaptive_min_seq_len, is_long,
+            num_warps=4,
+        )
+
+    if adaptive_min_seq_len:
+        assert t == actual == 16 and s == 64 and adaptive_seq_lens.shape == (2,)
+        launch(4, False)
+        launch(s, True)
+    else:
+        launch(s, False)

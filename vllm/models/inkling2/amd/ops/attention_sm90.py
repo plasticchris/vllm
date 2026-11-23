@@ -81,6 +81,8 @@ def _rel_attention_kernel(
     MODE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    ADAPT_MIN: tl.constexpr = 0,
+    ADAPT_LONG: tl.constexpr = False,
 ):
     TOKENS: tl.constexpr = BLOCK_M // G
     E_PAD: tl.constexpr = E + 256
@@ -95,6 +97,8 @@ def _rel_attention_kernel(
     if first_tok >= q_len:
         return
     seqlen_k = tl.load(SeqLens + req)
+    if ADAPT_MIN and (seqlen_k >= ADAPT_MIN) != ADAPT_LONG:
+        return  # the merge branches on the same per-request length
     past = seqlen_k - q_len
 
     rows = tl.arange(0, BLOCK_M)
@@ -241,6 +245,8 @@ def rel_attention(
     num_splits: int,
     mode: int,
     launch_config: tuple[int, int, int] | None = None,
+    adaptive_min_seq_len: int = 0,
+    _adaptive_bucket: bool | None = None,
 ) -> None:
     """Launch `_rel_attention_kernel` over the requests of `cu_seqlens_q`.
 
@@ -260,6 +266,22 @@ def rel_attention(
     assert q.stride(2) == 1
     assert mode != MODE_GATED or num_splits == 1
     draft = rel_logits is None
+    if adaptive_min_seq_len:
+        assert mode == MODE_PARTIAL and not draft and window == 0
+        assert num_tokens == 16 and max_query_len == 8 and cache_seqlens.shape == (2,)
+        if _adaptive_bucket is None:
+            assert num_splits == 64
+            for count, is_long in ((4, False), (64, True)):
+                rel_attention(
+                    q, key_cache, value_cache, out, lse, rel_logits, gate, sinks,
+                    block_table=block_table, cache_seqlens=cache_seqlens,
+                    cu_seqlens_q=cu_seqlens_q, max_query_len=max_query_len,
+                    softmax_scale=softmax_scale, window=window, num_splits=count,
+                    mode=mode, launch_config=launch_config,
+                    adaptive_min_seq_len=adaptive_min_seq_len, _adaptive_bucket=is_long,
+                )
+            return
+        assert num_splits == (64 if _adaptive_bucket else 4)
     extent = 0
     if rel_logits is not None:
         extent = rel_logits.shape[2] - 256
@@ -331,6 +353,8 @@ def rel_attention(
         MODE=mode,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
+        ADAPT_MIN=adaptive_min_seq_len,
+        ADAPT_LONG=bool(_adaptive_bucket),
         num_warps=warps,
         num_stages=1,
     )
