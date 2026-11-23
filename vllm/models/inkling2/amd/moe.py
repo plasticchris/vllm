@@ -25,6 +25,9 @@ FUSED_COMBINE = os.environ.get("INKLING_FUSED_COMBINE", "0") == "1"
 STAGE_EXPERTS = os.environ.get("INKLING_STAGE_EXPERTS", "off")
 MX_CODEBOOK = os.environ.get("INKLING_MX_CODEBOOK", "0") == "1"
 SPARSE_EXPERT_OUTPUT = os.environ.get("INKLING_SPARSE_EXPERT_OUTPUT", "0") == "1"
+Q8_ROUTE_PACK = os.environ.get("INKLING_Q8_ROUTE_PACK", "0") == "1"
+if Q8_ROUTE_PACK:
+    from .ops.q8_route_pack import pack_q8_routes
 
 QuantFormat = Literal["nvfp4", "mxfp8"]
 
@@ -123,13 +126,22 @@ class Inkling2Experts(nn.Module):
             self.mx_codebook = build_mx_codebook(self.w13_weight.device)
 
     def forward(self, x, ids, weights):
-        local = ids - self.ep_rank * self.num_experts
-        local = torch.where((local >= 0) & (local < self.num_experts), local, -1)
         fused_combine = (
             FUSED_COMBINE and self.topk == 8 and x.shape[-1] == 2304
             and x.dtype == torch.bfloat16
         )
         sparse = SPARSE_EXPERT_OUTPUT and fused_combine and self.ep_size > 1
+        layout = None
+        if (
+            Q8_ROUTE_PACK and sparse and self.nvfp4
+            and self.ep_size == 4 and self.num_experts == 32
+            and x.shape[0] == 8 and ids.shape == (8, 8)
+            and ids.dtype == torch.int32 and ids.is_contiguous()
+        ):
+            local, layout = pack_q8_routes(ids, self.ep_rank)
+        else:
+            local = ids - self.ep_rank * self.num_experts
+            local = torch.where((local >= 0) & (local < self.num_experts), local, -1)
 
         def project(inp, name, divisor, layout=None):
             stage = x.shape[0] >= 2048 and (
@@ -150,7 +162,7 @@ class Inkling2Experts(nn.Module):
                 **extra,
             )
 
-        up, layout = project(x, "w13", self.topk)
+        up, layout = project(x, "w13", self.topk, layout)
         mask = local if sparse else None
         activated = situ(up, weights.reshape(-1), self.gate_cap, self.up_cap, local=mask)
         down, _ = project(activated, "w2", 1, layout)
