@@ -1,9 +1,14 @@
 """Bounded split-KV dispatch shared by the target and DSpark draft."""
 
+import os
+
 import torch
 from .attention_sm90 import rel_attention, MODE_GATED, MODE_PARTIAL
 from .attention_merge import merge_partials
 from .tuning import OPTIMIZED, attention_launch_config
+
+_STABLE_WIDE_VERIFY = os.environ.get("INKLING_WIDE_GRAPH_STABLE_ATTN", "0") == "1"
+_STABLE_WIDE_MAX_REQS = int(os.environ.get("INKLING_WIDE_GRAPH_MAX_REQS", "4"))
 
 
 def run_attention(
@@ -25,6 +30,15 @@ def run_attention(
     num_actual_tokens=None,
 ):
     t, h, d = q.shape
+    # The full graph captures this host launch policy on dummy lengths.
+    # For uniform DSpark Q8 decode at C2–C4, use the same split/tiles in
+    # eager and captured execution. The GPU still reads the real lengths.
+    if (
+        _STABLE_WIDE_VERIFY and max_query_len == 8
+        and 2 <= cache_seqlens.shape[0] <= _STABLE_WIDE_MAX_REQS
+        and t == 8 * cache_seqlens.shape[0] and num_actual_tokens == t
+    ):
+        max_seq_len = 4096
     splits, config = (
         attention_launch_config(
             t,
