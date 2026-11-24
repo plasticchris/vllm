@@ -5,6 +5,8 @@ Prefill only. Weight conversion cost is included in benchmark comparisons.
 Decode retains packed GEMMs. Scaling/rounding match the packed weight-only path.
 """
 
+import os
+
 import torch
 from vllm.triton_utils import triton, tl
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
@@ -45,6 +47,20 @@ def _unpack(
         v = _e4m3(raw) * tl.exp2(s.to(tl.float32) - 127.0)
     tl.store(D + z, v.to(D.dtype.element_ty), z < TOTAL)
 
+
+@triton.jit
+def _unpack_grouped(W,S,G,D,N:tl.constexpr,K:tl.constexpr,NG:tl.constexpr,B:tl.constexpr):
+    g=tl.program_id(0)*B+tl.arange(0,B)
+    q=tl.arange(0,8)
+    b=tl.load(W+g[:,None]*8+q[None,:],g[:,None]<NG,0)
+    s=tl.load(S.to(tl.pointer_type(tl.uint8))+g,g<NG,0)
+    outer=tl.load(G+g//(N*K//16),g<NG,1.)
+    factor=_e4m3_bits(s)*outer
+    codes=tl.interleave(b&15,b>>4)
+    v=_e2m1_bf16_bits(codes)*factor[:,None]
+    tl.store(D+g[:,None]*16+tl.arange(0,16)[None,:],v.to(D.dtype.element_ty),g[:,None]<NG)
+
+_STAGE_UNPACK_REUSE = os.environ.get("INKLING_STAGE_UNPACK_REUSE", "0") == "1"
 
 @triton.jit
 def _gemm(
@@ -104,19 +120,26 @@ def staged_expert_gemm(
     if layout is None:
         layout = moe_align_block_size(ids, bm, e, ignore_invalid_experts=True)
     dense = torch.empty((e, n, k), device=x.device, dtype=x.dtype)
-    _unpack[(triton.cdiv(dense.numel(), 1024),)](
-        weight,
-        scale,
-        global_scale,
-        dense,
-        n,
-        k,
-        dense.numel(),
-        nvfp4,
-        1024,
-        INTEGER_DECODE=INTEGER_FP4,
-        num_warps=4,
-    )
+    if (_STAGE_UNPACK_REUSE and nvfp4 and INTEGER_FP4 and e == 32 and n == 2304
+            and k in (1152, 2304) and ids.shape == (2048, 8)):
+        groups = dense.numel() // 16
+        _unpack_grouped[(triton.cdiv(groups, 64),)](
+            weight, scale, global_scale, dense, n, k, groups, 64, num_warps=4,
+        )
+    else:
+        _unpack[(triton.cdiv(dense.numel(), 1024),)](
+            weight,
+            scale,
+            global_scale,
+            dense,
+            n,
+            k,
+            dense.numel(),
+            nvfp4,
+            1024,
+            INTEGER_DECODE=INTEGER_FP4,
+            num_warps=4,
+        )
     # Nonlocal rows are left untouched only for masked consumers.
     allocate = torch.empty if sparse_output else torch.zeros
     out = allocate((ids.numel(), n), device=x.device, dtype=x.dtype)
