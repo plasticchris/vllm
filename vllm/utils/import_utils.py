@@ -410,7 +410,16 @@ def _has_module(module_name: str) -> bool:
     for the same module incur no additional overhead.
     """
     try:
-        if importlib.util.find_spec(module_name) is None:
+        try:
+            spec = importlib.util.find_spec(module_name)
+        except ModuleNotFoundError as exc:
+            # Resolving a dotted name raises when one of its parent packages
+            # is absent, rather than returning None. This is not a broken
+            # installation. Don't swallow a missing unrelated dependency.
+            if exc.name and module_name.startswith(exc.name + "."):
+                return False
+            raise
+        if spec is None:
             return False
         importlib.import_module(module_name)
     except Exception:
