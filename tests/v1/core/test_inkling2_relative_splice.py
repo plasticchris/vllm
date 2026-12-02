@@ -148,6 +148,14 @@ class RelativeSplice(unittest.TestCase):
     def test_explicit_contract(self):
         c = self.config()
         self.assertTrue(is_relative_topology(c))
+        c.kv_cache_groups[1].kv_cache_specs["draft"] = AttentionSpec(
+            block_size=4,
+            num_kv_heads=1,
+            head_size=2,
+            dtype=torch.bfloat16,
+            leyline_position_encoding="rotary",
+        )
+        self.assertTrue(is_relative_topology(c))
         c.kv_cache_groups[0].kv_cache_specs["fa"] = AttentionSpec(
             block_size=4, num_kv_heads=1, head_size=2, dtype=torch.bfloat16
         )

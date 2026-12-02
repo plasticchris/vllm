@@ -80,11 +80,31 @@ class Inkling2DraftCache(Attention):
     def get_kv_cache_config(self, vllm_config):
         from dataclasses import replace
 
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            DFlashSlidingWindowManager,
+            SlidingWindowManager,
+        )
+
         layer = super().get_kv_cache_config(vllm_config)
         assert layer is not None
-        return replace(
-            layer, spec=replace(layer.spec, leyline_position_encoding="rotary")
-        )
+        spec = replace(layer.spec, leyline_position_encoding="rotary")
+        if layer.manager_cls is DFlashSlidingWindowManager:
+            # Inkling accepts opt-in per-request Leyline splices. A splice can
+            # resume at an interior donor boundary, whereas upstream's special
+            # draft policy backs only the tail of each prefill chunk. Preserve
+            # the ordinary SWA ownership contract for this model's rotary KV.
+            params = layer.manager_config.params
+            return replace(
+                layer,
+                spec=spec,
+                manager_config=SlidingWindowManager.config(
+                    sliding_window=params.sliding_window,
+                    extra_retained_tokens=params.extra_retained_tokens,
+                    bounded_replay=params.bounded_replay,
+                    rebuilt_by_replay=params.rebuilt_by_replay,
+                ),
+            )
+        return replace(layer, spec=spec)
 
 
 class Inkling2DraftSelfAttention(nn.Module):

@@ -7,11 +7,15 @@ pinned before allocation. Commit uses the existing atomic publication/fence.
 """
 
 import math
+
+from vllm.logger import init_logger
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
 from vllm.v1.core.kv_cache_utils import resolve_block_hashes
+
+logger = init_logger(__name__)
 
 
 def has_relative_cache_groups(config):
@@ -33,12 +37,21 @@ def is_relative_topology(config):
         }
         if (
             group.manager_cls not in (FullAttentionManager, SlidingWindowManager)
-            or encodings not in ({"relative"}, {"rotary"})
+            # Layouts can share an allocation policy even with different
+            # positional encodings. The worker validates and applies each
+            # layer's own encoding and geometry before touching storage.
+            or not encodings
+            or not encodings <= {"relative", "rotary"}
             or any(
                 getattr(spec, "tokens_per_state", None) != 1
                 for spec in group.distinct_specs
             )
         ):
+            logger.info_once(
+                "Relative splice cannot use KV policy %s (encodings=%s)",
+                group.manager_cls.__name__,
+                tuple(sorted(map(str, encodings))),
+            )
             return False
     return True
 
