@@ -57,6 +57,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     INPLACE_FINAL_STATE: tl.constexpr,  # whether to store final state inplace
     STORE_STATE_PER_TOKEN: tl.constexpr,  # 2-D indices: one state slot per token
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+    BETA_SCALE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     IS_CONTINUOUS_BATCHING: tl.constexpr,
     IS_SPEC_DECODING: tl.constexpr,
@@ -143,10 +144,12 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
 
         # compute beta_output = sigmoid(b)
         b_beta = tl.sigmoid(b_b.to(tl.float32))
+        if BETA_SCALE != 1.0:
+            b_beta *= BETA_SCALE
 
         if USE_QK_L2NORM_IN_KERNEL:
-            b_q = b_q * (tl.rsqrt(tl.sum(b_q * b_q) + 1e-6))
-            b_k = b_k * (tl.rsqrt(tl.sum(b_k * b_k) + 1e-6))
+            b_q = b_q * tl.rsqrt(tl.sum(b_q * b_q) + 1e-6)
+            b_k = b_k * tl.rsqrt(tl.sum(b_k * b_k) + 1e-6)
         b_q = b_q * scale
         # [BV, BK]
         if not IS_KDA:
@@ -216,6 +219,7 @@ def fused_sigmoid_gating_delta_rule_update(
     use_qk_l2norm_in_kernel: bool = False,
     is_kda: bool = False,
     has_initial_state: torch.Tensor | None = None,
+    beta_scale: float = 1.0,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -304,6 +308,7 @@ def fused_sigmoid_gating_delta_rule_update(
         STORE_STATE_PER_TOKEN=ssm_state_indices is not None
         and ssm_state_indices.ndim == 2,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+        BETA_SCALE=beta_scale,
         IS_KDA=is_kda,
         num_warps=num_warps,
         num_stages=num_stages,
