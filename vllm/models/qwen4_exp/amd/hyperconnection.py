@@ -186,10 +186,6 @@ class GatedResidual(nn.Module):
                 return_bias=False,
                 disable_tp=True,
             )
-            if self.pad_size:
-                weight = self.input_mix_weight_down_block_inject.weight
-                self._down_inject_loader = weight.weight_loader
-                weight.weight_loader = self._load_down_inject_with_padding
         else:
             self.input_mix_weight_down = ReplicatedLinear(
                 self.hyper_hidden_size,
@@ -262,15 +258,6 @@ class GatedResidual(nn.Module):
                     w_down_inject, self.hc_norm.weight, self.hc_count
                 )
             )
-
-    def _load_down_inject_with_padding(self, param, loaded_weight, shard_id=None):
-        self._down_inject_loader(param, loaded_weight, shard_id)
-        if shard_id != 2:
-            # The third shard is alignment storage, not a checkpoint tensor.
-            # Initialize it via the normal loader without exempting either
-            # of the real projections from weight tracking.
-            padding = param.new_zeros((self.pad_size, self.hyper_hidden_size))
-            self._down_inject_loader(param, padding, 2)
 
     def mix(
         self, hidden_states: torch.Tensor

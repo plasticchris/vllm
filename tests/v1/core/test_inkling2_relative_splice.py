@@ -2,12 +2,11 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 import torch
-from vllm.models.inkling2.amd.cache_specs import (
-    RelativeFullAttentionSpec,
-    RelativeSlidingWindowSpec,
-    RotaryFullAttentionSpec,
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 from vllm.v1.core.leyline_relative import (
     is_relative_topology,
     prepare_relative_splice,
@@ -23,19 +22,22 @@ from vllm.v1.attention.ops.leyline_relative import (
 
 class RelativeSplice(unittest.TestCase):
     def config(self):
-        def spec(cls, **kw):
-            return cls(
-                block_size=4, num_kv_heads=1, head_size=2, dtype=torch.bfloat16, **kw
-            )
-
+        spec = AttentionSpec(
+            block_size=4,
+            num_kv_heads=1,
+            head_size=2,
+            dtype=torch.bfloat16,
+            leyline_position_encoding="relative",
+        )
         return NS(
             num_blocks=16,
             has_mamba_layers=False,
             kv_cache_groups=[
-                NS(kv_cache_spec=spec(RelativeFullAttentionSpec), layer_names=["fa"]),
-                NS(
-                    kv_cache_spec=spec(RelativeSlidingWindowSpec, sliding_window=4),
-                    layer_names=["conv"],
+                KVCacheGroup.from_layers(
+                    {"fa": FullAttentionManager.layer_config(spec)}
+                ),
+                KVCacheGroup.from_layers(
+                    {"conv": SlidingWindowManager.layer_config(spec, sliding_window=4)}
                 ),
             ],
         )
@@ -71,8 +73,11 @@ class RelativeSplice(unittest.TestCase):
                 kernel_size=4,
                 prefix="test.conv",
             )
-            spec = owner.get_kv_cache_spec(cfg)
-        self.assertEqual((spec.sliding_window, spec.block_size), (4, 64))
+            layer = owner.get_kv_cache_config(cfg)
+        spec = layer.spec
+        self.assertEqual(
+            (layer.manager_config.params.sliding_window, spec.block_size), (4, 64)
+        )
         self.assertEqual(spec.page_size_bytes, 1024**2)
         self.assertEqual(spec.leyline_position_encoding, "relative")
 
@@ -97,16 +102,26 @@ class RelativeSplice(unittest.TestCase):
                 kernel_size=4,
                 prefix="test.conv",
             )
-            spec = owner.get_kv_cache_spec(cfg)
+            layer = owner.get_kv_cache_config(cfg)
+        spec = layer.spec
         self.assertEqual(
-            (spec.sliding_window, spec.block_size, spec.head_size), (4, 64, 2560)
+            (
+                layer.manager_config.params.sliding_window,
+                spec.block_size,
+                spec.head_size,
+            ),
+            (4, 64, 2560),
         )
         self.assertEqual(spec.page_size_bytes, 655360)
 
     def test_mixed_rotary_group(self):
         c = self.config()
-        c.kv_cache_groups[1].kv_cache_spec = RotaryFullAttentionSpec(
-            block_size=4, num_kv_heads=1, head_size=2, dtype=torch.bfloat16
+        c.kv_cache_groups[1].kv_cache_specs["conv"] = AttentionSpec(
+            block_size=4,
+            num_kv_heads=1,
+            head_size=2,
+            dtype=torch.bfloat16,
+            leyline_position_encoding="rotary",
         )
         self.assertTrue(is_relative_topology(c))
         raw = torch.arange(16 * 1 * 4 * 4).reshape(16, 1, 4, 4).to(torch.bfloat16)
@@ -133,7 +148,7 @@ class RelativeSplice(unittest.TestCase):
     def test_explicit_contract(self):
         c = self.config()
         self.assertTrue(is_relative_topology(c))
-        c.kv_cache_groups[0].kv_cache_spec = FullAttentionSpec(
+        c.kv_cache_groups[0].kv_cache_specs["fa"] = AttentionSpec(
             block_size=4, num_kv_heads=1, head_size=2, dtype=torch.bfloat16
         )
         self.assertFalse(is_relative_topology(c))

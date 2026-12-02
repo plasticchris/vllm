@@ -190,9 +190,11 @@ def test_adaptive_prefill_control_reacts_once_per_prefill_observation():
 
     assert engine._adaptive_prefill_p99_ms >= 500
     assert engine._adaptive_prefill_penalty_p99_ms >= 470
-    assert engine._adaptive_control_p99_ms == 30.0
+    assert engine._adaptive_control_p99_ms == engine._adaptive_prefill_penalty_p99_ms
     assert engine._adaptive_prefill_interval == 24
 
+    # A previous cheaper chunk makes the next expensive chunk reducible.
+    engine._adaptive_prefill_step_by_budget[408] = 100.0
     output.scheduled_timestamp = time.monotonic() - 0.6
     EngineCore._observe_prefill_control(engine, output)
     assert engine._adaptive_control_p99_ms >= 500
@@ -241,8 +243,9 @@ def test_adaptive_prefill_cold_start_reacts_to_first_prefill():
         model_step_elapsed_ms=0.0,
     )
     EngineCore._observe_prefill_control(engine, output)
-    assert engine._adaptive_prefill_interval == 36
-    assert engine._adaptive_prefill_budget == 816
+    # The first measured chunk also establishes the reachable target floor.
+    assert engine._adaptive_prefill_interval == 24
+    assert engine._adaptive_prefill_budget == 2448
     assert engine._adaptive_prefill_observations == 1
     assert engine._adaptive_cold_start is False
 
@@ -260,9 +263,7 @@ def test_adaptive_prefill_control_forces_aged_service():
         prefill_schedule_adaptive_min_token_budget=816,
         _last_prefill_service_time=time.monotonic() - 11.0,
         _prefill_schedule_step=7,
-        scheduler=SimpleNamespace(
-            get_oldest_prefill_wait_seconds=lambda: 20.0
-        ),
+        scheduler=SimpleNamespace(get_oldest_prefill_wait_seconds=lambda: 20.0),
     )
     assert not EngineCore._should_throttle_prefills(engine, high_load=True)
     assert engine._adaptive_aging_interval == 29
@@ -280,6 +281,7 @@ def test_adaptive_prefill_control_resets_after_quiet_period():
         _adaptive_prefill_latencies=deque([600.0], maxlen=128),
         _adaptive_decode_latencies=deque([30.0], maxlen=128),
         _adaptive_high_load_latencies=deque([30.0, 600.0], maxlen=128),
+        _adaptive_drain_latencies=deque([50.0], maxlen=128),
         _adaptive_prefill_observations=8,
         _adaptive_prefill_healthy_windows=2,
         _adaptive_prefill_p99_ms=600.0,
@@ -291,9 +293,10 @@ def test_adaptive_prefill_control_resets_after_quiet_period():
         _adaptive_quiet_since=1.0,
     )
     EngineCore._reset_adaptive_prefill_control(engine)
-    assert engine._adaptive_prefill_interval == 128
+    assert engine._adaptive_prefill_interval == 4
     assert engine._adaptive_prefill_budget == 2448
     assert not engine._adaptive_high_load_latencies
+    assert not engine._adaptive_drain_latencies
     assert engine._adaptive_control_p99_ms is None
     assert engine._adaptive_cold_start is True
     assert engine._adaptive_reset_count == 3
@@ -352,7 +355,7 @@ def test_dynamic_mamba_prefill_subblock_tracks_decode_pressure():
     )
     assert EngineCore._current_mamba_prefill_subblock(engine, True, False) == 408
     engine._adaptive_control_p99_ms = 100.0
-    assert EngineCore._current_mamba_prefill_subblock(engine, True, False) == 816
+    assert EngineCore._current_mamba_prefill_subblock(engine, True, False) == 408
     engine._adaptive_control_p99_ms = 300.0
     assert EngineCore._current_mamba_prefill_subblock(engine, True, False) == 204
     engine._adaptive_control_p99_ms = 100.0
@@ -367,12 +370,14 @@ def test_overlap_controller_applies_adaptive_prefill_budget():
         _adaptive_aging_token_budget=None,
         decode_active_prefill_token_budget=2448,
     )
-    assert EngineCore._current_prefill_token_budget(
-        engine, high_load=False, overlap=True
-    ) == 816
-    assert EngineCore._current_prefill_token_budget(
-        engine, high_load=False, overlap=False
-    ) == 2448
+    assert (
+        EngineCore._current_prefill_token_budget(engine, high_load=False, overlap=True)
+        == 816
+    )
+    assert (
+        EngineCore._current_prefill_token_budget(engine, high_load=False, overlap=False)
+        == 2448
+    )
 
 
 def test_adaptive_prefill_controller_prefers_decode_gap_signal():

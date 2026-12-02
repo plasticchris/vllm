@@ -10,7 +10,7 @@ from enum import IntEnum, StrEnum, unique
 from fractions import Fraction
 from functools import cached_property
 from math import prod
-from typing import TYPE_CHECKING, NamedTuple, Self
+from typing import TYPE_CHECKING, Literal, NamedTuple, Self
 
 import torch
 
@@ -484,6 +484,8 @@ class AttentionSpec(KVCacheSpec):
     topk_buffer_width: int | None = None
     """Width of the model's sparse top-k indices buffer, including padding."""
     is_index_group_leader: bool = False
+    # Explicit model contract for opt-in Leyline copying; absence is unknown.
+    leyline_position_encoding: Literal["relative", "rotary"] | None = None
 
     def __post_init__(self):
         super().__post_init__()

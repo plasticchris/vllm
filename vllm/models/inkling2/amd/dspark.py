@@ -77,17 +77,14 @@ def all_reduce_add_rmsnorm(x, residual, norm):
 
 
 class Inkling2DraftCache(Attention):
-    def get_kv_cache_spec(self, vllm_config):
-        from vllm.v1.kv_cache_interface import SlidingWindowSpec, replace_as
-        from .cache_specs import RotaryFullAttentionSpec, RotarySlidingWindowSpec
+    def get_kv_cache_config(self, vllm_config):
+        from dataclasses import replace
 
-        spec = super().get_kv_cache_spec(vllm_config)
-        cls = (
-            RotarySlidingWindowSpec
-            if isinstance(spec, SlidingWindowSpec)
-            else RotaryFullAttentionSpec
+        layer = super().get_kv_cache_config(vllm_config)
+        assert layer is not None
+        return replace(
+            layer, spec=replace(layer.spec, leyline_position_encoding="rotary")
         )
-        return replace_as(spec, cls)
 
 
 class Inkling2DraftSelfAttention(nn.Module):

@@ -72,6 +72,7 @@ from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
     CrossAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -1761,9 +1762,7 @@ def test_prefill_auto_hold_holds_prefill_then_admits(hold_steps):
     # Exactly hold_steps decode-only steps follow the prefill, then release.
     # Unlike a fixed interval, the prefill itself does NOT spend a hold step.
     # Reset synthetic means after updates so CPU wall noise cannot change it.
-    (next_req,) = create_requests(
-        num_requests=1, num_tokens=64, req_ids=["next0"]
-    )
+    (next_req,) = create_requests(num_requests=1, num_tokens=64, req_ids=["next0"])
     scheduler.add_request(next_req)
     for i in range(hold_steps):
         out = scheduler.schedule()
@@ -3213,24 +3212,38 @@ def test_preempted_request_resumes_from_its_cached_prefix():
         use_kv_connector=True,
     )
     low = create_requests_with_priority(
-        num_requests=1, priorities=[1], arrival_times=[0.0], num_tokens=30, starting_idx=0,
+        num_requests=1,
+        priorities=[1],
+        arrival_times=[0.0],
+        num_tokens=30,
+        starting_idx=0,
     )[0]
     high = create_requests_with_priority(
-        num_requests=1, priorities=[0], arrival_times=[1.0], num_tokens=32, starting_idx=1,
+        num_requests=1,
+        priorities=[0],
+        arrival_times=[1.0],
+        num_tokens=32,
+        starting_idx=1,
     )[0]
     scheduler.add_request(low)
     o = scheduler.schedule()
     mo = ModelRunnerOutput(
-        req_ids=[low.request_id], sampled_token_ids=[[100]], logprobs=None,
-        prompt_logprobs_dict={}, pooler_output=[],
+        req_ids=[low.request_id],
+        sampled_token_ids=[[100]],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
     )
     scheduler.update_from_output(o, mo)
 
     scheduler.add_request(high)
     o = scheduler.schedule()
     mo = ModelRunnerOutput(
-        req_ids=[low.request_id, high.request_id], sampled_token_ids=[[100], [100]],
-        logprobs=None, prompt_logprobs_dict={}, pooler_output=[],
+        req_ids=[low.request_id, high.request_id],
+        sampled_token_ids=[[100], [100]],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
     )
     scheduler.update_from_output(o, mo)
 
@@ -3240,8 +3253,11 @@ def test_preempted_request_resumes_from_its_cached_prefix():
     assert list(scheduler.waiting) == [low]
 
     mo = ModelRunnerOutput(
-        req_ids=[low.request_id, high.request_id], sampled_token_ids=[[], [100]],
-        logprobs=None, prompt_logprobs_dict={}, pooler_output=[],
+        req_ids=[low.request_id, high.request_id],
+        sampled_token_ids=[[], [100]],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
     )
     scheduler.update_from_output(o, mo)
     scheduler.finish_requests(high.request_id, RequestStatus.FINISHED_STOPPED)
@@ -10365,7 +10381,6 @@ def _create_asgard_hybrid_scheduler(
         cache_config=CacheConfig(
             block_size=block_size,
             enable_prefix_caching=True,
-            mamba_cache_mode="align",
         ),
         kv_transfer_config=KVTransferConfig(
             kv_connector="MockKVConnector",
@@ -10382,48 +10397,37 @@ def _create_asgard_hybrid_scheduler(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["fa"],
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=block_size,
                     num_kv_heads=1,
                     head_size=1,
                     dtype=torch.float32,
                 ),
             ),
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["mamba"],
                 MambaSpec(
                     block_size=block_size,
                     shapes=((1, 1),),
                     dtypes=(torch.float32,),
-                    mamba_cache_mode="align",
                 ),
+                manager_config=MambaManager.config(enable_prefix_caching=True),
             ),
         ],
     )
-    register_all_kvcache_specs(vllm_config)
     scheduler = Scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=block_size,
         hash_block_size=block_size,
-        log_stats=True,
+        collect_stats=True,
     )
-    # Rebase port: asgard's original fixture ran under mamba_cache_mode="all"
-    # (no aligned prefill splits). Upstream dropped the "all" literal (now
-    # align|none), so emulate it: keep the "align" spec (valid literal) but
-    # disable the aligned-split behavior that "all" never had.
     scheduler.need_mamba_block_aligned_split = False
     # This fixture constructs synchronous Scheduler directly, not AsyncScheduler.
     scheduler.scheduler_config.async_scheduling = False
-    # These CPU splice-planner tests model a donor with every boundary snapshot
-    # resident. The removed public `all` mode is not a launch option: select the
-    # manager's dense allocation oracle only inside this synthetic fixture.
-    for manager in scheduler.kv_cache_manager.coordinator.single_type_managers:
-        if isinstance(manager.kv_cache_spec, MambaSpec):
-            manager.mamba_cache_mode = "all"
     return scheduler
 
 
@@ -12294,6 +12298,32 @@ def _make_donor_spliced_hybrid_requests(block_size: int):
     return donor_req, spliced_req, donor_tokens, spliced_tokens
 
 
+def _seed_synthetic_mamba_boundaries(scheduler, donor_req):
+    """The planner's positive fixture assumes immutable donor snapshots exist.
+
+    This is not a GPU execution test. Populate missing full-boundary snapshots
+    explicitly, rather than toggling removed Mamba allocation APIs on a live
+    manager. Real retain/publish behavior is tested separately above.
+    """
+    pool = scheduler.kv_cache_manager.block_pool
+    for gid, manager in enumerate(
+        scheduler.kv_cache_manager.coordinator.single_type_managers
+    ):
+        if type(manager) is not MambaManager:
+            continue
+        size = manager.block_size
+        assert size == pool.hash_block_size
+        count = (donor_req.num_prompt_tokens - 1) // size
+        for i in range(count):
+            if pool.get_cached_block(donor_req.block_hashes[i], [gid]):
+                continue
+            blocks = pool.get_new_blocks(1)
+            pool.cache_full_blocks(
+                donor_req, [pool.null_block] * i + blocks, i, i + 1, size, gid
+            )
+            pool.free_blocks(blocks)
+
+
 def _seed_hybrid_donor(scheduler, block_size, donor_req, donor_tokens):
     """Run the donor prefill to completion so its blocks are in the cache."""
     scheduler.connector = None
@@ -12314,6 +12344,7 @@ def _seed_hybrid_donor(scheduler, block_size, donor_req, donor_tokens):
         ),
     )
     assert donor_req.is_finished()
+    _seed_synthetic_mamba_boundaries(scheduler, donor_req)
     return donor_blocks
 
 
@@ -12622,7 +12653,6 @@ def test_hybrid_splice_unaligned_replacement_and_multi_block_skip():
     # jump: remove_skipped_blocks must not null the trailing speculative block
     # before allocate_new_blocks relocates it across the jump.
     mamba_mgr = scheduler.kv_cache_manager.coordinator.single_type_managers[1]
-    mamba_mgr.mamba_cache_mode = "align"
     mamba_mgr.num_speculative_blocks = 2
     mamba_mgr.last_state_block_idx = {}
     mamba_mgr._allocated_block_reqs = set()
@@ -12663,6 +12693,7 @@ def test_hybrid_splice_unaligned_replacement_and_multi_block_skip():
             ),
         )
 
+    _seed_synthetic_mamba_boundaries(scheduler, donor_req)
     replacement = [9001, 9002, 9003, 9004]
     spliced_tokens = donor_tokens[:16] + replacement + donor_tokens[40:]
     (spliced_req,) = create_requests(
@@ -12740,17 +12771,14 @@ def test_hybrid_splice_unaligned_replacement_and_multi_block_skip():
     assert not out_fb.mamba_state_transplants
     assert s2.kv_splice_stats["fallback"] == "donor_kv_missing"
     assert out_fb.num_scheduled_tokens["spliced"] == 36
-    # Because prepare_splice fell back to ordinary prefill, the APC cap must be
-    # cleared so all 3 full blocks of the fallback request are cached normally
-    # for subsequent turns!
+    # Fallback clears the publication cap; the full-attention group publishes
+    # the complete computed prefix. The Mamba test group has no reserved
+    # internal checkpoint lanes, so a chunk ending at 52 need not save at 48.
     assert getattr(s2, "_leyline_max_cacheable_tokens", None) is None
-    for gid in (0, 1):
-        assert (
-            scheduler2.kv_cache_manager.block_pool.get_cached_block(
-                s2.block_hashes[2], [gid]
-            )
-            is not None
-        )
+    assert (
+        scheduler2.kv_cache_manager.block_pool.get_cached_block(s2.block_hashes[2], [0])
+        is not None
+    )
 
 
 def test_hybrid_splice_qsa_flash_next_topology_and_rope_splices():
@@ -12762,7 +12790,7 @@ def test_hybrid_splice_qsa_flash_next_topology_and_rope_splices():
         apply_kv_cache_block_splices_inplace,
         compute_delta_cos_sin,
     )
-    from vllm.v1.kv_cache_interface import CircularBufferSpec, MLAAttentionSpec
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
     block_size = 16
     num_blocks = 120
@@ -12786,7 +12814,6 @@ def test_hybrid_splice_qsa_flash_next_topology_and_rope_splices():
         cache_config=CacheConfig(
             block_size=block_size,
             enable_prefix_caching=True,
-            mamba_cache_mode="align",
         ),
     )
     vllm_config.cache_config.num_gpu_blocks = num_blocks
@@ -12794,16 +12821,16 @@ def test_hybrid_splice_qsa_flash_next_topology_and_rope_splices():
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["qsa_main"],
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=block_size,
                     num_kv_heads=2,
                     head_size=8,
                     dtype=torch.bfloat16,
                 ),
             ),
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["qsa_compressed"],
                 MLAAttentionSpec(
                     block_size=block_size,
@@ -12813,44 +12840,39 @@ def test_hybrid_splice_qsa_flash_next_topology_and_rope_splices():
                     tokens_per_state=4,
                 ),
             ),
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["qsa_ring"],
-                CircularBufferSpec(
+                AttentionSpec(
                     block_size=4,
                     num_kv_heads=1,
                     head_size=8,
                     head_size_v=0,
                     dtype=torch.bfloat16,
                 ),
+                manager_config=CircularBufferManager.config(),
             ),
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["mamba"],
                 MambaSpec(
                     block_size=block_size,
                     shapes=((1, 4),),
                     dtypes=(torch.float32,),
-                    mamba_cache_mode="align",
                 ),
+                manager_config=MambaManager.config(enable_prefix_caching=True),
             ),
         ],
     )
-    register_all_kvcache_specs(vllm_config)
     scheduler = Scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=block_size,
         hash_block_size=block_size,
-        log_stats=True,
+        collect_stats=True,
     )
 
     scheduler.need_mamba_block_aligned_split = False
     scheduler.scheduler_config.async_scheduling = False
-    # Synthetic all-boundary residency, as in _create_asgard_hybrid_scheduler.
-    for manager in scheduler.kv_cache_manager.coordinator.single_type_managers:
-        if isinstance(manager.kv_cache_spec, MambaSpec):
-            manager.mamba_cache_mode = "all"
-
     donor_tokens = list(range(100, 168))  # 68 tokens
     # Replace [16, 33) (17 tokens) with [999] (1 token): delta = -16 (multiple of 4),
     # e=33 and middle_end=17 are 1 mod 4 -> auto-aligned by advancing +3 into suffix!
@@ -12881,6 +12903,7 @@ def test_hybrid_splice_qsa_flash_next_topology_and_rope_splices():
         ),
     )
 
+    _seed_synthetic_mamba_boundaries(scheduler, donor_req)
     (spliced_req,) = create_requests(
         num_requests=1,
         num_tokens=len(spliced_tokens),

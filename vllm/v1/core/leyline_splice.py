@@ -17,10 +17,10 @@ from vllm.v1.core.kv_cache_utils import (
     MambaStateTransplant,
     resolve_block_hashes,
 )
-from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    MambaSpec,
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
 )
 
 if TYPE_CHECKING:
@@ -77,8 +77,11 @@ def prepare_splice(
     if extra.get("kv_splice_mode", "off") != "amortize":
         return None
     from vllm.v1.core.leyline_relative import (
-        has_relative_cache_groups, is_relative_topology, prepare_relative_splice,
+        has_relative_cache_groups,
+        is_relative_topology,
+        prepare_relative_splice,
     )
+
     relative = is_relative_topology(manager.kv_cache_config)
     if has_relative_cache_groups(manager.kv_cache_config) and not relative:
         _fallback(request, "unsupported_relative_cache_topology")
@@ -141,11 +144,11 @@ def prepare_splice(
     mamba = []
     circular = []
     for gid, (group, mgr) in enumerate(zip(groups, managers)):
-        if isinstance(group.kv_cache_spec, CircularBufferSpec):
+        if group.manager_cls is CircularBufferManager:
             circular.append((gid, mgr))
-        elif isinstance(group.kv_cache_spec, FullAttentionSpec):
+        elif group.manager_cls is FullAttentionManager:
             fa.append((gid, mgr))
-        elif isinstance(group.kv_cache_spec, MambaSpec):
+        elif group.manager_cls is MambaManager:
             mamba.append((gid, mgr))
         else:
             _fallback(request, "unsupported_cache_topology")
@@ -158,11 +161,10 @@ def prepare_splice(
         _fallback(request, "block_size_mismatch")
         return None
     compress_ratios = [
-        int(group.kv_cache_spec.tokens_per_state)
+        spec.tokens_per_state
         for gid, _ in fa
-        for group in (groups[gid],)
-        if isinstance(group.kv_cache_spec.tokens_per_state, int)
-        and group.kv_cache_spec.tokens_per_state > 1
+        for spec in groups[gid].distinct_specs
+        if isinstance(spec.tokens_per_state, int) and spec.tokens_per_state > 1
     ]
     if compress_ratios:
         cr_lcm = 1

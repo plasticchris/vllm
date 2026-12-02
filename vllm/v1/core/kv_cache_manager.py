@@ -32,9 +32,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    CrossAttentionSpec,
-    EncoderOnlyAttentionSpec,
-    FullAttentionSpec,
     KVCacheConfig,
     get_reusable_prefix_length,
 )
@@ -1059,7 +1056,10 @@ class KVCacheManager:
         if not directives or not donor_hashes or not self.enable_caching:
             return 0
         from vllm.v1.core.leyline_relative import has_relative_cache_groups
-        if self.kv_cache_config.has_mamba_layers or has_relative_cache_groups(self.kv_cache_config):
+
+        if self.kv_cache_config.has_mamba_layers or has_relative_cache_groups(
+            self.kv_cache_config
+        ):
             # Hybrid/relative jumps are planned BEFORE allocation and committed atomically.
             # Never enter the legacy post-allocation copy/advance path.
             return 0
@@ -1077,7 +1077,7 @@ class KVCacheManager:
                     self.kv_cache_config.kv_cache_groups,
                 )
             )
-            if isinstance(group.kv_cache_spec, FullAttentionSpec)
+            if group.manager_cls is FullAttentionManager
         ]
         if not full_attn_managers:
             return 0
@@ -1095,8 +1095,7 @@ class KVCacheManager:
         new_cursor = 0
         total_spliced_tokens = 0
         can_advance_computed = (
-            not self.kv_cache_config.has_mamba_layers
-            and len(directives) == 1
+            not self.kv_cache_config.has_mamba_layers and len(directives) == 1
         )
 
         for item in directives:
@@ -1156,7 +1155,11 @@ class KVCacheManager:
 
                 for (_, mgr), src_blk in zip(full_attn_managers, cached_donor_blocks):
                     dst_blk = mgr.req_to_blocks[request.request_id][target_blk_idx]
-                    if dst_blk.is_null or src_blk.is_null or dst_blk.block_id == src_blk.block_id:
+                    if (
+                        dst_blk.is_null
+                        or src_blk.is_null
+                        or dst_blk.block_id == src_blk.block_id
+                    ):
                         continue
                     # Retain both endpoints for the step's CoW copy
                     src_blk.ref_cnt += 1

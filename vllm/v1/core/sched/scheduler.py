@@ -80,7 +80,6 @@ from vllm.v1.engine import (
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
-    MambaSpec,
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
@@ -527,17 +526,6 @@ class Scheduler(SchedulerInterface):
                     speculative_config.num_speculative_tokens_per_batch_size,
                     vllm_max_batch_size=self.scheduler_config.max_num_seqs,
                     vllm_num_speculative_tokens=self.num_spec_tokens,
-                )
-            self.use_eagle = speculative_config.uses_target_hidden_states
-            self.use_eagle_block_drop = speculative_config.use_eagle_block_drop()
-            if (
-                speculative_config.needs_eagle_block_drop()
-                and speculative_config.disable_eagle_block_drop
-            ):
-                logger.warning(
-                    "EAGLE trailing prefix-cache block dropping is disabled. "
-                    "This is experimental and may affect speculative-token "
-                    "acceptance rates."
                 )
 
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
@@ -2339,7 +2327,8 @@ class Scheduler(SchedulerInterface):
                     hybrid_advance = 0
                     if (
                         not self.use_pp
-                        and self.dcp_world_size == self.pcp_world_size == 1
+                        and self.dcp_world_size == 1
+                        and self.parallel_config.prefill_context_parallel_size == 1
                         and not load_kv_async
                         and num_external_computed_tokens == 0
                     ):
@@ -2700,6 +2689,7 @@ class Scheduler(SchedulerInterface):
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
                 if is_waiting_prefill:
+                    prefill_admitted = True
                     scheduled_prefill_tokens += num_new_tokens
                 if forced_prefill_pending and request_id == eb_forced_prefill_id:
                     # The aged prefill was scheduled this step: the
@@ -2781,10 +2771,7 @@ class Scheduler(SchedulerInterface):
         # carries prefill when it ran an in-flight chunk or admitted a
         # request with prompt left to compute; anything else scheduled is
         # decode. Empty steps record nothing and keep the means.
-        if (
-            self.prefill_auto_hold_share > 0.0
-            and total_num_scheduled_tokens > 0
-        ):
+        if self.prefill_auto_hold_share > 0.0 and total_num_scheduled_tokens > 0:
             self._prefill_auto_hold_pending.append(
                 (scheduled_timestamp, prefill_scheduled or prefill_admitted)
             )
@@ -4422,7 +4409,6 @@ class Scheduler(SchedulerInterface):
 
             sched_spec_tokens[req_id] = spec_token_ids
 
-
     def get_max_decode_tokens(self) -> int:
         return max(
             (
@@ -4665,7 +4651,7 @@ class Scheduler(SchedulerInterface):
         # model without a full-attention group applies no splice, so leave its
         # (Mamba) cache registration uncapped.
         if not any(
-            not isinstance(g.kv_cache_spec, MambaSpec)
+            g.manager_cls is not MambaManager
             for g in self.kv_cache_config.kv_cache_groups
         ):
             return

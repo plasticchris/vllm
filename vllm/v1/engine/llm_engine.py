@@ -447,9 +447,7 @@ class LLMEngine:
                         if iteration_stats
                         else 0
                     ),
-                    preempted_reqs=(
-                        iteration_stats.num_preempted_reqs if iteration_stats else 0
-                    ),
+                    preempted_reqs=outputs.scheduler_stats.num_preempted_reqs,
                     prefix_cache_queries=pc.queries,
                     prefix_cache_hits=pc.hits,
                     kv_evictions=len(outputs.scheduler_stats.kv_cache_eviction_events),

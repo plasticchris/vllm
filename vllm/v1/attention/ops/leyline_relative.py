@@ -39,10 +39,7 @@ def apply_relative_splices(context, config, splices):
                 raise ValueError("Relative splice expects [B,H,T,D] storage")
             inv_freq = None
             head_dim = None
-            if (
-                getattr(group.kv_cache_spec, "leyline_position_encoding", None)
-                == "rotary"
-            ):
+            if group.kv_cache_specs[name].leyline_position_encoding == "rotary":
                 inv_freq = getattr(context[name], "leyline_rope_inv_freq", None)
                 head_dim = getattr(context[name], "head_size", None)
                 if (

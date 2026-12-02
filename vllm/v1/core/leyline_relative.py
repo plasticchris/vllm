@@ -7,27 +7,40 @@ pinned before allocation. Commit uses the existing atomic publication/fence.
 """
 
 import math
-from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.core.kv_cache_utils import resolve_block_hashes
 
 
 def has_relative_cache_groups(config):
     return any(
-        getattr(g.kv_cache_spec, "leyline_position_encoding", None) == "relative"
+        getattr(spec, "leyline_position_encoding", None) == "relative"
         for g in getattr(config, "kv_cache_groups", ())
+        for spec in g.distinct_specs
     )
 
 
 def is_relative_topology(config):
     groups = getattr(config, "kv_cache_groups", ())
-    encodings = [
-        getattr(g.kv_cache_spec, "leyline_position_encoding", None) for g in groups
-    ]
-    return "relative" in encodings and all(
-        isinstance(g.kv_cache_spec, (FullAttentionSpec, SlidingWindowSpec))
-        and encoding in ("relative", "rotary")
-        for g, encoding in zip(groups, encodings)
-    )
+    if not has_relative_cache_groups(config):
+        return False
+    for group in groups:
+        encodings = {
+            getattr(spec, "leyline_position_encoding", None)
+            for spec in group.distinct_specs
+        }
+        if (
+            group.manager_cls not in (FullAttentionManager, SlidingWindowManager)
+            or encodings not in ({"relative"}, {"rotary"})
+            or any(
+                getattr(spec, "tokens_per_state", None) != 1
+                for spec in group.distinct_specs
+            )
+        ):
+            return False
+    return True
 
 
 def prepare_relative_splice(manager, request, s, e, r, length):
@@ -35,17 +48,18 @@ def prepare_relative_splice(manager, request, s, e, r, length):
 
     groups = manager.kv_cache_config.kv_cache_groups
     managers = manager.coordinator.single_type_managers
-    full = [
-        i
-        for i, g in enumerate(groups)
-        if isinstance(g.kv_cache_spec, FullAttentionSpec)
-    ]
+    full = [i for i, g in enumerate(groups) if g.manager_cls is FullAttentionManager]
     if not full:
         _fallback(request, "relative_no_full_attention")
         return None
     grid = math.lcm(*(mgr.block_size for mgr in managers))
     max_window = max(
-        (getattr(g.kv_cache_spec, "sliding_window", 0) or 0) for g in groups
+        (
+            g.sliding_window_reach + 1
+            for g in groups
+            if g.manager_cls is SlidingWindowManager
+        ),
+        default=0,
     )
     boundary = (e + length - 1) // grid * grid
     # Require the entire sliding history to lie in the matched suffix.
@@ -59,8 +73,11 @@ def prepare_relative_splice(manager, request, s, e, r, length):
         hashes = resolve_block_hashes(
             request.donor_block_hashes, manager.block_pool.hash_block_size, bs
         )
-        window = getattr(group.kv_cache_spec, "sliding_window", None)
-        pos = e if window is None else max(e, boundary - (window - 1))
+        pos = (
+            e
+            if group.manager_cls is FullAttentionManager
+            else max(e, boundary - group.sliding_window_reach)
+        )
         while pos < boundary:
             index, offset = divmod(pos, bs)
             if index >= len(hashes):

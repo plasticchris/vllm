@@ -840,9 +840,7 @@ class EngineCore:
             # Replaces the worker output's (empty) list rather than extending it.
             eco.scheduler_stats.iteration_records = [iteration_details]
 
-    def _attach_kv_cache_stats(
-        self, outputs: dict[int, EngineCoreOutputs]
-    ) -> None:
+    def _attach_kv_cache_stats(self, outputs: dict[int, EngineCoreOutputs]) -> None:
         (
             immediate_blocks,
             evictable_blocks,
@@ -873,9 +871,7 @@ class EngineCore:
             output.kv_cache_pinned_tokens = pinned_tokens
             output.kv_cache_total_tokens = total_tokens
             output.request_kv_tokens = request_kv_tokens
-            output.step_prefill_tokens = getattr(
-                self, "_last_step_prefill_tokens", 0
-            )
+            output.step_prefill_tokens = getattr(self, "_last_step_prefill_tokens", 0)
             output.step_scheduled_tokens = getattr(
                 self, "_last_step_scheduled_tokens", 0
             )
@@ -933,9 +929,7 @@ class EngineCore:
                 if quiet_since is not None
                 else None
             )
-            output.prefill_control_tier = getattr(
-                self, "_adaptive_control_tier", None
-            )
+            output.prefill_control_tier = getattr(self, "_adaptive_control_tier", None)
             output.mamba_prefill_subblock_tokens = getattr(
                 self, "_last_mamba_prefill_subblock_tokens", None
             )
@@ -949,9 +943,7 @@ class EngineCore:
             output.spec_profitability = spec_profitability
 
     def _prefill_load_is_high(self) -> bool:
-        high_load_interval = getattr(
-            self, "prefill_schedule_high_load_interval", None
-        )
+        high_load_interval = getattr(self, "prefill_schedule_high_load_interval", None)
         high_load_budget = getattr(
             self, "decode_active_prefill_high_load_token_budget", None
         )
@@ -993,9 +985,8 @@ class EngineCore:
         # DPEngineCoreProc — keeps the budget overlap-behaved there too,
         # matching the P1-3 sub-block gate. The overlap path below is
         # byte-identical.)
-        if (
-            getattr(self, "prefill_schedule_mode", "overlap") == "eb"
-            and getattr(self, "_eb_idle_subblock_enabled", True)
+        if getattr(self, "prefill_schedule_mode", "overlap") == "eb" and getattr(
+            self, "_eb_idle_subblock_enabled", True
         ):
             return getattr(self, "decode_active_prefill_token_budget", None)
         if high_load is None:
@@ -1004,8 +995,7 @@ class EngineCore:
             overlap = high_load
         if (
             overlap
-            and getattr(self, "prefill_schedule_adaptive_target_ms", None)
-            is not None
+            and getattr(self, "prefill_schedule_adaptive_target_ms", None) is not None
         ):
             adaptive_budget = getattr(self, "_adaptive_prefill_budget", None)
             aging_budget = getattr(self, "_adaptive_aging_token_budget", None)
@@ -1054,8 +1044,8 @@ class EngineCore:
         # otherwise the baseline is inflated by the drains and every penalty
         # nets to ~0 -- which is exactly the blind spot that let the old
         # controller conclude prefill was harmless and relax the sub-block.
-        is_drain = (
-            not step_had_prefill and getattr(self, "_last_step_had_prefill", False)
+        is_drain = not step_had_prefill and getattr(
+            self, "_last_step_had_prefill", False
         )
         self._last_step_is_drain = is_drain
         drain_deque = getattr(self, "_adaptive_drain_latencies", None)
@@ -1080,9 +1070,7 @@ class EngineCore:
             return
 
         self._adaptive_high_load_latencies.append(elapsed_ms)
-        model_step_p99 = EngineCore._latency_p99(
-            self._adaptive_high_load_latencies
-        )
+        model_step_p99 = EngineCore._latency_p99(self._adaptive_high_load_latencies)
         scheduler = getattr(self, "scheduler", None)
         get_decode_gap = getattr(scheduler, "get_decode_gap_p99_ms", None)
         decode_gap_p99 = get_decode_gap() if get_decode_gap is not None else None
@@ -1101,13 +1089,9 @@ class EngineCore:
         self._last_prefill_service_time = time.monotonic()
         prefill_costs = getattr(self, "_prefill_ms_per_token_samples", None)
         if prefill_costs is not None:
-            prefill_costs.append(
-                elapsed_ms / scheduler_output.scheduled_prefill_tokens
-            )
+            prefill_costs.append(elapsed_ms / scheduler_output.scheduled_prefill_tokens)
         # Track the cheapest step per budget level for the target floor.
-        scheduled_tokens = getattr(
-            scheduler_output, "scheduled_prefill_tokens", 0
-        )
+        scheduled_tokens = getattr(scheduler_output, "scheduled_prefill_tokens", 0)
         step_by_budget = getattr(self, "_adaptive_prefill_step_by_budget", None)
         if step_by_budget is None:
             step_by_budget = self._adaptive_prefill_step_by_budget = {}
@@ -1411,12 +1395,8 @@ class EngineCore:
                     )
                 # Telemetry for /status: how many prefills this policy is
                 # holding back right now (waiting with no output tokens).
-                get_deferred = getattr(
-                    scheduler, "get_deferred_prefill_count", None
-                )
-                deferred_prefills = (
-                    get_deferred() if get_deferred is not None else 0
-                )
+                get_deferred = getattr(scheduler, "get_deferred_prefill_count", None)
+                deferred_prefills = get_deferred() if get_deferred is not None else 0
             self._adaptive_high_load = high_load
             self._adaptive_oldest_prefill_wait_seconds = oldest_wait
             self._adaptive_deferred_prefill_count = deferred_prefills
@@ -1493,11 +1473,11 @@ class EngineCore:
         step = self._prefill_schedule_step
         self._prefill_schedule_step += 1
         return not force_prefill_service and interval > 1 and step % interval != 0
+
     def _attach_weight_version(self, outputs: dict[int, EngineCoreOutputs]) -> None:
         # Weight versions change only while generation is paused.
         for eco in outputs.values():
             eco.weight_version = self._weight_version
-
 
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         """Schedule, execute, and make output.
@@ -1644,9 +1624,7 @@ class EngineCore:
             scheduler_output.high_prefill_load = high_prefill_load
             scheduler_output.prefill_decode_overlap = prefill_decode_overlap
             scheduler_output.mamba_prefill_subblock_tokens = mamba_subblock
-            self._last_step_prefill_tokens = (
-                scheduler_output.scheduled_prefill_tokens
-            )
+            self._last_step_prefill_tokens = scheduler_output.scheduled_prefill_tokens
             self._last_step_scheduled_tokens = (
                 scheduler_output.total_num_scheduled_tokens
             )
@@ -3522,6 +3500,7 @@ class DPEngineCoreProc(EngineCoreProc):
         )
 
         self.dp_sync_interval = vllm_config.parallel_config.dp_sync_interval
+        scheduler_config = vllm_config.scheduler_config
         self.prefill_schedule_high_load_interval = (
             scheduler_config.prefill_schedule_high_load_interval
         )
