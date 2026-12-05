@@ -822,6 +822,8 @@ class ModelConfig:
                 self.tokenizer_mode = "kimi_k3"
             elif arch == "HYV4VLForConditionalGeneration":
                 self.tokenizer_mode = "hy_v4"
+            elif arch == "Qwen4MoeForConditionalGeneration":
+                self.tokenizer_mode = "qwen4"
             elif arch == "DeepseekV32ForCausalLM":
                 self.tokenizer_mode = "deepseek_v32"
             elif arch in (
