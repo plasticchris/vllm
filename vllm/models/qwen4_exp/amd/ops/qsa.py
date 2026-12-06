@@ -129,9 +129,16 @@ def _qsa_mqa_paged_kernel(
     )
     if tl.program_id(1) == 0:
         tl.store(visible_blocks_ptr + rows, visible, mask=row_valid)
-    if tl.program_id(1) * BLOCK_N >= tl.max(tl.where(row_valid, visible, 0), axis=0):
-        return
     columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    if tl.program_id(1) * BLOCK_N >= tl.max(tl.where(row_valid, visible, 0), axis=0):
+        # The ROCm top-k consumes already-masked logits. Skipping the dot
+        # must not leave uninitialized values eligible for selection.
+        tl.store(
+            logits_ptr + rows[:, None] * stride_logits_row + columns[None, :],
+            -float("inf"),
+            mask=row_valid[:, None] & (columns[None, :] < num_columns),
+        )
+        return
     dims = tl.arange(0, BLOCK_D)
     logical_page = columns // PAGE_SIZE
     page_offset = columns % PAGE_SIZE
@@ -256,6 +263,11 @@ def _qsa_mqa_paged_rows_kernel(
     if tl.program_id(1) == 0:
         tl.store(visible_blocks_ptr + row, visible)
     if tl.program_id(1) * BLOCK_N >= visible:
+        tl.store(
+            logits_ptr + row * stride_logits_row + columns,
+            -float("inf"),
+            mask=columns < num_columns,
+        )
         return
     logical_page = columns // PAGE_SIZE
     page_offset = columns % PAGE_SIZE
