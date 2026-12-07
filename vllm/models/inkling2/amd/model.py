@@ -1,45 +1,33 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Inkling2 model (AMD).
+"""Experimental ROCm Inkling2, ordinary collectives and unfused conv/mix.
 
-Decoder layers are tied together by block attention residuals: instead of a
-single residual stream, each sublayer input is a learned softmax mix over the
-outputs of previous blocks of `n_layers_per_attn_res_block` layers plus the
-running partial block. Residual blocks are stored in bf16; mixes are fp32.
+DSpark is implemented separately; vision/LoRA remain unqualified. The
+checkpoint loader and the loop's bf16/fp32 rounding boundaries are retained.
+Decode can use bounded breakable capture, with dynamic attention eager breaks.
 """
 
 from collections import Counter
-from collections.abc import Callable, Hashable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
-
 import regex as re
 import torch
 from torch import nn
-
 from vllm.config import VllmConfig
-from vllm.distributed import tensor_model_parallel_all_reduce
-from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.distributed import tensor_model_parallel_all_gather
+from .target_collective import target_all_reduce
+from .ops.logits import InklingLogitsProcessor as LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
+    SupportsMultiModal,
     MultiModalEmbeddings,
     SupportsEagle3,
-    SupportsEncoderCudaGraph,
-    SupportsMultiModal,
 )
 from vllm.model_executor.models.utils import _merge_multimodal_embeddings
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
-from vllm.v1.worker.encoder_cudagraph_defs import (
-    EncoderCudaGraphCaptureInputs,
-    EncoderCudaGraphConfig,
-    EncoderCudaGraphReplayBuffers,
-    EncoderItemSpec,
-)
-
 from ..configs import Inkling2MMConfig, Inkling2ModelConfig
 from ..processing import (
     IMAGE_PLACEHOLDER,
@@ -48,14 +36,19 @@ from ..processing import (
     Inkling2ProcessingInfo,
 )
 from ..quant_config import Inkling2QuantConfig
-from . import is_supported_rocm_arch
+from .sconv_swa_attn import InklingConvState
 from .attention import Inkling2Attention
-from .moe import Inkling2MoE
-from .ops.attention import compute_log_scaling_tau
+from .moe import Inkling2MoE, QuantFormat
+from .sconv import ATTN_STREAM, MLP_STREAM, Inkling2ShortConv, conv_metadata
 from .ops.attn_res import attn_res
 from .ops.norm import rms_norm
-from .sconv import ATTN_STREAM, MLP_STREAM, Inkling2ConvState, Inkling2ShortConv
-from .vision import Inkling2VisionEncoder, VisionMetadata
+from .ops.linear import linear_k_groups
+
+
+def compute_log_scaling_tau(positions, n_floor, alpha):
+    return 1.0 + alpha * torch.log(
+        torch.clamp((positions + 1).float() / n_floor, min=1.0)
+    )
 
 
 class Inkling2RMSNorm(nn.Module):
@@ -125,7 +118,10 @@ class Inkling2DecoderLayer(nn.Module):
         layer_id: int,
         quant_config: Inkling2QuantConfig | None,
         prefix: str,
+        num_passes: int = 1,
     ) -> None:
+        """`num_passes > 1` (a loop core layer) gives each pass its own KV and
+        conv-state caches."""
         super().__init__()
         self.is_local = layer_id in config.local_layer_ids
         num_kv_heads = (
@@ -133,15 +129,24 @@ class Inkling2DecoderLayer(nn.Module):
             if self.is_local
             else config.num_key_value_heads
         )
-        self.conv_state = Inkling2ConvState(
-            num_kv_heads=num_kv_heads,
-            head_dim=config.swa_head_dim if self.is_local else config.head_dim,
-            hidden_size=config.hidden_size,
-            kernel_size=config.sconv_kernel_size,
-            prefix=f"{prefix}.conv_state",
+        self.conv_states = tuple(
+            InklingConvState(
+                num_kv_heads=num_kv_heads,
+                head_dim=config.swa_head_dim if self.is_local else config.head_dim,
+                hidden_size=config.hidden_size,
+                kernel_size=config.sconv_kernel_size,
+                prefix=f"{prefix}.conv_state" + (f".pass{p}" if p else ""),
+                replicate_hidden=True,
+            )
+            for p in range(num_passes)
         )
+        self.conv_state = self.conv_states[0]
         self.attn = Inkling2Attention(
-            config, self.is_local, self.conv_state, prefix=f"{prefix}.attn"
+            config,
+            self.is_local,
+            self.conv_state,
+            prefix=f"{prefix}.attn",
+            pass_conv_states=self.conv_states[1:],
         )
         eps = config.rms_norm_eps
         # Local layers: attn_norm; full layers: q/k/v_input_norm, stacked.
@@ -150,13 +155,12 @@ class Inkling2DecoderLayer(nn.Module):
             config.hidden_size, eps, num_inputs=self.num_attn_inputs
         )
         self.mlp_norm = Inkling2RMSNorm(config.hidden_size, eps)
-        if quant_config is None or not quant_config.is_mxfp8_layer(layer_id):
-            raise ValueError(
-                f"Inkling2 on ROCm runs MXFP8 experts only (layer {layer_id} "
-                "is not MXFP8); use an all-MXFP8 checkpoint such as "
-                "Inkling-2-Small-MXFP8"
-            )
-        self.mlp = Inkling2MoE(config)
+        expert_format: QuantFormat = (
+            "mxfp8"
+            if quant_config is not None and quant_config.is_mxfp8_layer(layer_id)
+            else "nvfp4"
+        )
+        self.mlp = Inkling2MoE(config, expert_format, config.layer_visit_ids(layer_id))
         self.attn_sconv, self.mlp_sconv = (
             Inkling2ShortConv(
                 config.hidden_size, config.sconv_kernel_size, self.conv_state, stream
@@ -169,14 +173,29 @@ class Inkling2DecoderLayer(nn.Module):
         positions: torch.Tensor,
         inputs: Sequence[torch.Tensor],
         tau: torch.Tensor | None,
+        out: torch.Tensor | None = None,
+        pass_idx: int = 0,
     ) -> torch.Tensor:
-        """This rank's partial attention output on the normalized `inputs`."""
-        if self.is_local:
-            return self.attn(positions, inputs[0])
-        return self.attn(positions, inputs[0], inputs[1], inputs[2], tau)
+        """This rank's partial attention output on the normalized `inputs`
+        (one for local layers, or separate q/k/v inputs)."""
+        if self.is_local and len(inputs) == 1:
+            return self.attn(positions, inputs[0], out=out, pass_idx=pass_idx)
+        return self.attn(
+            positions,
+            inputs[0],
+            inputs[1],
+            inputs[2],
+            None if self.is_local else tau,
+            out,
+            pass_idx,
+        )
 
 
 class Inkling2Model(nn.Module):
+    # Whether TP > 1 keeps a token shard of the hidden stream for large
+    # batches (sequence parallel).
+    seq_parallel_paths = True
+
     def __init__(
         self,
         config: Inkling2ModelConfig,
@@ -194,14 +213,26 @@ class Inkling2Model(nn.Module):
             config.hidden_size, config.rms_norm_eps, out_dtype=None
         )
         self.layers = nn.ModuleList(
-            Inkling2DecoderLayer(config, i, quant_config, f"{prefix}.layers.{i}")
+            self._make_layer(config, i, quant_config, f"{prefix}.layers.{i}")
             for i in range(config.num_hidden_layers)
         )
         self.attn_res = Inkling2AttnRes(config)
         self.norm = Inkling2RMSNorm(config.hidden_size, config.rms_norm_eps)
+        # Large batches keep a token shard of the hidden stream on each rank.
+        self.allreduce_workspace = None
+        self.seq_parallel = None
         # Layers whose input (the partial block) the DSpark draft reads; layer
         # id num_hidden_layers stands for the final-norm output.
         self.aux_hidden_state_layers: tuple[int, ...] = ()
+
+    def _make_layer(
+        self,
+        config: Inkling2ModelConfig,
+        layer_id: int,
+        quant_config: Inkling2QuantConfig | None,
+        prefix: str,
+    ) -> Inkling2DecoderLayer:
+        return Inkling2DecoderLayer(config, layer_id, quant_config, prefix)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_norm(self.embed_tokens(input_ids))
@@ -224,67 +255,183 @@ class Inkling2Model(nn.Module):
         num_tokens, hidden = inputs_embeds.shape
         aux_hidden_states = []
         num_layers = len(self.layers)
+        # With a conv-state cache (TP > 1), the hidden-stream conv runs fused
+        # with the next AttnRes mix: small batches also fuse each sublayer's
+        # all-reduce, larger ones run it on the all-reduced input. Large
+        # batches keep a token shard of the hidden stream on each rank
+        # (reduce-scatter, then `conv_mix`), also in profile runs (no
+        # conv-state cache) for their memory use.
+        workspace = self.allreduce_workspace
+        plan = [(False, False)] * 2
+        has_cache = conv_metadata(self.layers[0].conv_state) is not None
+        sp = self.seq_parallel
+        if sp is not None and num_tokens < sp.min_tokens:
+            sp = None
+        conv_mix = workspace is not None and has_cache
+        if conv_mix and sp is None:
+            assert workspace is not None
+            plan = workspace.plan(num_tokens)
+        (attn_fused, attn_two_shot), (moe_fused, moe_two_shot) = plan
         # stack[:num_blocks] holds completed blocks; stack[num_blocks] is the
-        # running partial block.
+        # running partial block (of this rank's shard of rows[:capacity]).
         max_blocks = -(-num_layers // self.block_size)
-        stack = inputs_embeds.new_empty((max_blocks + 1, num_tokens, hidden))
-        stack[0].copy_(inputs_embeds)
+        begin, end, capacity = 0, num_tokens, num_tokens
+        prefix_align = 0
+        if sp is not None:
+            begin, end, capacity = sp.shard(num_tokens)
+            prefix_align = self._prefix_align() if has_cache else 0
+        stacked = inputs_embeds.new_empty((max_blocks + 1, capacity, hidden))
+        stack = stacked[:, : end - begin]
+        stack[0].copy_(inputs_embeds[begin:end])
         num_blocks = 0
-        tau = None
-        if self.config.log_scaling_n_floor is not None:
-            tau = compute_log_scaling_tau(
-                positions,
-                self.config.log_scaling_n_floor,
-                self.config.log_scaling_alpha,
-            )
+        tau = self._log_scaling_tau(positions)
+        # The fused MoE all-reduce also produces the next layer's inputs.
+        inputs = None
         for i, layer in enumerate(self.layers):
             partial = stack[num_blocks]
             if i in self.aux_hidden_state_layers:
-                aux_hidden_states.append(partial.clone())
-            if num_blocks == 0:
+                if sp is None:
+                    aux_hidden_states.append(partial.clone())
+                else:
+                    aux_hidden_states.append(
+                        tensor_model_parallel_all_gather(stacked[num_blocks], 0)[
+                            :num_tokens
+                        ]
+                    )
+            if inputs is None and num_blocks == 0:
+                # The shard of the first block holds this rank's rows only.
+                first_in = partial if sp is None else inputs_embeds
                 inputs = [
-                    layer.attn_norm(partial, j) for j in range(layer.num_attn_inputs)
+                    layer.attn_norm(first_in, j) for j in range(layer.num_attn_inputs)
                 ]
-            else:
+            elif inputs is None:
                 query = self.attn_res.attn_queries[i - 1]
                 inputs = self._mix(stack[:num_blocks], partial, query, layer.attn_norm)
-            attn_partial = layer.attention(positions, inputs, tau)
-            attn_out = layer.attn_sconv(
-                tensor_model_parallel_all_reduce(attn_partial), positions
+            attn_partial = layer.attention(
+                positions,
+                inputs,
+                tau,
+                out=None if sp is None else sp.partial(num_tokens),
             )
 
             mlp_query = self.attn_res.mlp_queries[i]
             # The MLP input mixes the blocks with (partial +) attn_out.
             first = i % self.block_size == 0
-            if first:
-                mlp_in = self._mix(
-                    stack[: num_blocks + 1], attn_out, mlp_query, layer.mlp_norm
+            if sp is not None or conv_mix:
+                attn_out = torch.empty_like(partial)
+                mix_args = (
+                    positions,
+                    attn_out,
+                    stack[: num_blocks + first],
+                    None if first else partial,
+                    mlp_query,
+                    layer.mlp_norm,
                 )
+                if sp is not None:
+                    shard, halo = sp.reduce_scatter(num_tokens)
+                    mlp_in = layer.attn_sconv.conv_mix(
+                        shard, *mix_args, sp=sp, halo=halo, prefix_align=prefix_align
+                    )
+                elif attn_fused:
+                    assert workspace is not None
+                    mlp_in = layer.attn_sconv.all_reduce_mix(
+                        workspace, *mix_args, x=attn_partial, two_shot=attn_two_shot
+                    )
+                else:
+                    attn_reduced = target_all_reduce(attn_partial)
+                    mlp_in = layer.attn_sconv.conv_mix(attn_reduced, *mix_args)
             else:
-                mlp_in = self._mix(
-                    stack[:num_blocks], partial, mlp_query, layer.mlp_norm, attn_out
-                )
+                attn_out = layer.attn_sconv(target_all_reduce(attn_partial), positions)
+                if first:
+                    mlp_in = self._mix(
+                        stack[: num_blocks + 1], attn_out, mlp_query, layer.mlp_norm
+                    )
+                else:
+                    mlp_in = self._mix(
+                        stack[:num_blocks], partial, mlp_query, layer.mlp_norm, attn_out
+                    )
             # The MLP short conv also applies the residual update.
             residual = None if first else partial
             if residual is None:
                 num_blocks += 1
-            layer.mlp_sconv(
-                layer.mlp(mlp_in[0]),
+            inputs = None
+            if sp is None and not conv_mix:
+                layer.mlp_sconv(
+                    layer.mlp(mlp_in[0]),
+                    positions,
+                    addend=attn_out,
+                    residual=residual,
+                    out=stack[num_blocks],
+                )
+                continue
+            if i + 1 < num_layers:
+                query = self.attn_res.attn_queries[i]
+                norm = self.layers[i + 1].attn_norm
+            else:
+                query, norm = self.attn_res.output_query, self.norm
+            mix_args = (
                 positions,
-                addend=attn_out,
-                residual=residual,
-                out=stack[num_blocks],
+                stack[num_blocks],
+                stack[:num_blocks],
+                None,
+                query,
+                norm,
             )
+            if sp is not None:
+                layer.mlp(mlp_in[0], reduce=False, push=sp)
+                shard, halo = sp.pushed(num_tokens)
+                inputs = layer.mlp_sconv.conv_mix(
+                    shard,
+                    *mix_args,
+                    addend=attn_out,
+                    residual=residual,
+                    sp=sp,
+                    halo=halo,
+                    prefix_align=prefix_align,
+                )
+            elif moe_fused:
+                assert workspace is not None
+                inputs = layer.mlp_sconv.all_reduce_mix(
+                    workspace,
+                    *mix_args,
+                    combine=layer.mlp(mlp_in[0], reduce=False),
+                    addend=attn_out,
+                    residual=residual,
+                    two_shot=moe_two_shot,
+                )
+            else:
+                # The MoE output is all-reduced (in bf16) inside layer.mlp.
+                moe_reduced = layer.mlp(mlp_in[0])
+                inputs = layer.mlp_sconv.conv_mix(
+                    moe_reduced, *mix_args, addend=attn_out, residual=residual
+                )
 
-        out = self._mix(
-            stack[:num_blocks],
-            stack[num_blocks],
-            self.attn_res.output_query,
-            self.norm,
-        )[0]
+        if inputs is not None:
+            # The all-gather buffer is reused by the next forward.
+            out = inputs[0] if sp is None else inputs[0].clone()
+        else:
+            out = self._mix(
+                stack[:num_blocks],
+                stack[num_blocks],
+                self.attn_res.output_query,
+                self.norm,
+            )[0]
         if self.aux_hidden_state_layers:
             return out, [*aux_hidden_states, out]
         return out
+
+    def _log_scaling_tau(self, positions: torch.Tensor) -> torch.Tensor | None:
+        if self.config.log_scaling_n_floor is None:
+            return None
+        return compute_log_scaling_tau(
+            positions, self.config.log_scaling_n_floor, self.config.log_scaling_alpha
+        )
+
+    def _prefix_align(self) -> int:
+        """A token multiple of every prefix-cache hit (a KV cache block size
+        of the full-attention layers)."""
+        layer = next(layer for layer in self.layers if not layer.is_local)
+        return layer.attn.kv_cache.shape[2]
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -292,14 +439,10 @@ class Inkling2Model(nn.Module):
     info=Inkling2ProcessingInfo,
     dummy_inputs=Inkling2DummyInputsBuilder,
 )
-class Inkling2ForConditionalGeneration(
-    nn.Module,
-    SupportsMultiModal,
-    SupportsEagle3,
-    SupportsEncoderCudaGraph,
-):
-    # Weights mirror the checkpoint names after these substitutions, except for
-    # the fused per-layer weights in ``_shards``.
+class Inkling2ForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsEagle3):
+    packed_modules_mapping = {
+        "qkvr": ["wq_du", "wr_du", "gate_attn", "attn_sink_proj", "wk_dv", "wv_dv"]
+    }
     _renames = (
         ("model.llm.unembed.", "lm_head."),
         ("model.llm.embed.", "model.embed_tokens."),
@@ -320,176 +463,46 @@ class Inkling2ForConditionalGeneration(
         ".v_input_norm.": (".attn_norm.", 2),
     }
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+    def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
-        config: Inkling2MMConfig = vllm_config.model_config.hf_config
-        quant_config = vllm_config.quant_config
-        assert quant_config is None or isinstance(quant_config, Inkling2QuantConfig)
-        assert vllm_config.parallel_config.pipeline_parallel_size == 1
-        if not is_supported_rocm_arch():
-            raise ValueError(
-                "Inkling2 on ROCm requires gfx942 (CDNA3, MI300 series) or "
-                "gfx950 (CDNA4, MI350 series)"
-            )
-        if config.text_config.loop_config is not None:
-            raise ValueError(
-                "Looped Inkling2 checkpoints (Inkling 2 Mini) are not supported on ROCm"
-            )
-        if vllm_config.model_config.enable_prompt_embeds:
-            # The reference applies embed_norm to raw input embeddings, which
-            # cannot be told apart from already-normalized ones here.
-            raise ValueError("Inkling2 does not support prompt embeddings")
-        self.config = config
-        self.text_config = text_config = config.text_config
-        self.visual = (
-            Inkling2VisionEncoder(config.vision_config, text_config.hidden_size)
-            if config.vision_config is not None
-            and vllm_config.model_config.multimodal_config is not None
-            and vllm_config.model_config.multimodal_config.get_limit_per_prompt("image")
-            else None
-        )
-        self.model = Inkling2Model(text_config, quant_config, f"{prefix}model")
-        self.lm_head = ParallelLMHead(
-            text_config.padded_vocab_size, text_config.hidden_size
-        )
+        if vllm_config.lora_config is not None:
+            raise NotImplementedError("ROCm Inkling2 LoRA is not qualified")
+        self.config = vllm_config.model_config.hf_config
+        self.text_config = c = self.config.text_config
+        self.visual = None
+        if vllm_config.parallel_config.pipeline_parallel_size != 1:
+            raise ValueError("ROCm Inkling2 requires PP1")
+        cls = Inkling2Model
+        if c.loop_config is not None:
+            from .loop import Inkling2LoopModel
+
+            cls = Inkling2LoopModel
+        self.model = cls(c, vllm_config.quant_config, f"{prefix}model")
+        self.lm_head = ParallelLMHead(c.padded_vocab_size, c.hidden_size)
         self.logits_processor = LogitsProcessor(
-            text_config.padded_vocab_size,
-            org_vocab_size=text_config.vocab_size,
-            soft_cap=text_config.final_logit_softcapping,
+            c.padded_vocab_size,
+            org_vocab_size=c.vocab_size,
+            soft_cap=c.final_logit_softcapping,
         )
 
-    def get_language_model(self) -> nn.Module:
+    def get_language_model(self):
         return self
 
-    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+    def set_aux_hidden_state_layers(self, layers):
         self.model.aux_hidden_state_layers = tuple(layers)
 
     @classmethod
-    def get_placeholder_str(cls, modality: str, i: int) -> str | None:
+    def get_placeholder_str(cls, modality, i):
         if modality.startswith("image"):
             return IMAGE_PLACEHOLDER
-        raise ValueError("Only image modality is supported")
+        raise ValueError("Unsupported modality")
 
-    def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
-        patches = kwargs.get("vision_pixels")
-        grid_thw = kwargs.get("vision_grid_thw")
-        if patches is None or grid_thw is None:
-            return ()
-        assert isinstance(patches, torch.Tensor)
-        assert isinstance(grid_thw, torch.Tensor)
-        assert self.visual is not None
-        embeds = self.visual(patches, grid_thw)
-        return embeds.split(grid_thw.prod(-1).tolist())
-
-    # Encoder CUDA graphs (``compilation_config.cudagraph_mm_encoder``): one
-    # graph per output-token budget; padded rows are dead (zero-length
-    # sequences, never pooled).
-    _graph_metadata_keys = ("meta", "patch_rows", "pixel_offsets", "pool_rows")
-
-    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
-        return EncoderCudaGraphConfig(
-            modalities=["image"],
-            buffer_keys=[
-                "vision_pixels",
-                *self._graph_metadata_keys,
-                "cu_seqlens",
-            ],
-            out_hidden_size=self.text_config.hidden_size,
-        )
-
-    def get_encoder_cudagraph_budget_range(
-        self, vllm_config: VllmConfig
-    ) -> tuple[int, int]:
-        # 64 tokens: a 320x320 image.
-        return 64, min(
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            vllm_config.model_config.max_model_len,
-        )
-
-    def get_encoder_cudagraph_item_specs(
-        self, mm_kwargs: dict[str, Any]
-    ) -> list[EncoderItemSpec]:
-        return [
-            EncoderItemSpec(input_size=h * w, output_tokens=h * w)
-            for _, h, w in mm_kwargs["vision_grid_thw"].tolist()
-        ]
-
-    def select_encoder_cudagraph_items(
-        self, mm_kwargs: dict[str, Any], indices: list[int]
-    ) -> dict[str, Any]:
-        grid_thw = mm_kwargs["vision_grid_thw"]
-        pixels = mm_kwargs["vision_pixels"]
-        patches = pixels.split(grid_thw.prod(-1).tolist())
-        return {
-            # Empty under data-parallel sharding when a rank gets no images.
-            "vision_pixels": torch.cat([pixels[:0], *(patches[i] for i in indices)]),
-            "vision_grid_thw": grid_thw[indices],
-        }
-
-    def _graph_values(
-        self, patches: torch.Tensor, grid: list[list[int]]
-    ) -> dict[str, torch.Tensor]:
-        assert self.visual is not None
-        metadata = self.visual.metadata(grid, patches.device)
-        return {
-            "vision_pixels": patches,
-            **{key: getattr(metadata, key) for key in self._graph_metadata_keys},
-            "cu_seqlens": metadata.cu_seqlens,
-        }
-
-    def prepare_encoder_cudagraph_capture_inputs(
-        self,
-        token_budget: int,
-        max_batch_size: int,
-        max_frames_per_batch: int,
-        device: torch.device,
-        dtype: torch.dtype,
-        path: str = "default",
-        axis_keys: tuple[Hashable, ...] | None = None,
-    ) -> EncoderCudaGraphCaptureInputs:
-        assert self.visual is not None
-        side = self.visual.patch_size * self.visual.merge_size
-        per_item = -(-token_budget // max_batch_size)
-        pixels = torch.zeros(
-            (max_batch_size * per_item, side, side, 3),
-            dtype=torch.bfloat16,
-            device=device,
-        )
-        grid = [[1, 1, per_item]] * max_batch_size
-        return EncoderCudaGraphCaptureInputs(values=self._graph_values(pixels, grid))
-
-    def prepare_encoder_cudagraph_replay_buffers(
-        self,
-        mm_kwargs: dict[str, Any],
-        max_batch_size: int,
-        max_frames_per_batch: int,
-        path: str = "default",
-    ) -> EncoderCudaGraphReplayBuffers:
-        return EncoderCudaGraphReplayBuffers(
-            values=self._graph_values(
-                mm_kwargs["vision_pixels"],
-                mm_kwargs["vision_grid_thw"].tolist(),
+    def embed_multimodal(self, **kwargs):
+        if kwargs.get("vision_pixels") is not None:
+            raise NotImplementedError(
+                "ROCm Inkling2 vision is not implemented yet; use text-only mode"
             )
-        )
-
-    def encoder_cudagraph_forward(
-        self, values: dict[str, torch.Tensor], path: str = "default"
-    ) -> torch.Tensor:
-        assert self.visual is not None
-        meta = values["meta"]
-        metadata = VisionMetadata(
-            **{key: values[key] for key in self._graph_metadata_keys},
-            cu_seqlens=values["cu_seqlens"],
-            # Bounds every sequence a replay can pack into the buffers.
-            max_seqlen=meta.shape[0],
-        )
-        return self.visual.encode(values["vision_pixels"], metadata)
-
-    def encoder_eager_forward(
-        self, mm_kwargs: dict[str, Any], path: str = "default"
-    ) -> torch.Tensor:
-        assert self.visual is not None
-        return self.visual(mm_kwargs["vision_pixels"], mm_kwargs["vision_grid_thw"])
+        return ()
 
     def embed_input_ids(
         self,
@@ -525,6 +538,8 @@ class Inkling2ForConditionalGeneration(
         return self.logits_processor(self.lm_head, hidden_states)
 
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Existing MRv2 batch-sharded sampler exchanges vocab shards only to
+        # each request's owning rank, rather than replicating the full matrix.
         return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -561,6 +576,12 @@ class Inkling2ForConditionalGeneration(
                 raise ValueError(f"Unexpected checkpoint tensor: {name}")
             param = params[name]
             if param.dtype != weight.dtype:
+                if ".mlp.experts." in name and weight.dtype == torch.bfloat16:
+                    raise ValueError(
+                        f"{name}: BF16 expert weights are not supported; the "
+                        "Inkling2 experts are NVFP4 / MXFP8, as declared per "
+                        "tensor in the checkpoint's hf_quant_config.json"
+                    )
                 raise ValueError(
                     f"{name}: checkpoint dtype {weight.dtype} != {param.dtype}"
                 )
@@ -583,11 +604,3 @@ class Inkling2ForConditionalGeneration(
         if missing := params.keys() - loaded:
             raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")
         return loaded
-
-
-class Inkling2LoopForConditionalGeneration(Inkling2ForConditionalGeneration):
-    """The `inkling2_loop` checkpoints' architecture name; their loop config
-    is rejected at construction."""
-
-
-__all__ = ["Inkling2ForConditionalGeneration", "Inkling2LoopForConditionalGeneration"]

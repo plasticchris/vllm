@@ -12,6 +12,11 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
+def rsqrt(x):
+    return tl.div_rn(1.0, tl.sqrt_rn(x))
+
+
+@triton.jit
 def _rms_norm_kernel(
     X,
     W,
@@ -25,7 +30,7 @@ def _rms_norm_kernel(
     cols = tl.arange(0, BLOCK)
     mask = cols < N
     x = tl.load(X + row * stride_x + cols, mask, other=0).to(tl.float32)
-    rstd = tl.rsqrt(tl.div_rn(tl.sum(x * x), N) + eps)
+    rstd = rsqrt(tl.div_rn(tl.sum(x * x), N) + eps)
     y = x * rstd
     y = y * tl.load(W + cols, mask, other=0).to(tl.float32)
     tl.store(Y + row * N + cols, y.to(Y.dtype.element_ty), mask)
@@ -57,22 +62,12 @@ def rms_norm(
     return out
 
 
-def fused_add_rms_norm(
-    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
-) -> None:
-    """In place: `residual += x; x = rms_norm(residual)`, normalizing the
-    unrounded fp32 sum (as flashinfer's `fused_add_rmsnorm`)."""
-    total = x.float() + residual
-    residual.copy_(total)
-    x.copy_(rms_norm(total, weight, eps, x.dtype))
-
-
 @triton.jit
 def _l2_clip(X, Scale, heads, cols, mask, threshold, eps, tau, HAS_TAU):
     x = tl.load(X + heads * cols.shape[1] + cols, mask, other=0).to(tl.float32)
     x = x * tl.load(Scale + heads * cols.shape[1] + cols, mask, other=0).to(tl.float32)
     sum_sq = tl.sum(x * x, axis=1)
-    norm = tl.where(sum_sq > 0, sum_sq * tl.rsqrt(sum_sq), 0.0)
+    norm = tl.where(sum_sq > 0, sum_sq * rsqrt(sum_sq), 0.0)
     y = x * tl.minimum(tl.div_rn(threshold, norm + eps), 1.0)[:, None]
     if HAS_TAU:
         y = y.to(X.dtype.element_ty).to(tl.float32) * tau
@@ -116,8 +111,8 @@ def qr_clip_rel_tokens(
     read from the `shift_rel_proj` table `RelProj`). Clipped values are
     rounded, then scaled by the fp32 per-token `tau`.
 
-    The logits are written sheared for `rel_attention`'s 128-token query
-    tiles: `E + 256` columns per head, column `c` holding
+    The logits are written sheared, as tml_fa4's `ShearingBias` does for
+    128-token query tiles: `E + 256` columns per head, column `c` holding
     key `c + (n_block_max - 10) * 128`, where `n_block_max` bounds the key
     blocks of the token's tile, plus the table's padding (keys right of the
     diagonal, and for window layers those past the extent, are -inf)."""

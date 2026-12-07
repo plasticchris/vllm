@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inkling2 short convolutions with their state kept in a sliding-window cache.
 
-Each decoder layer owns one `Inkling2ConvState` (Inkling v1's conv state)
+Each decoder layer owns one `InklingConvState` (shared with Inkling v1)
 holding its four conv streams (K, V, attn-out, mlp-out) packed head-major. K/V
 are TP-sharded with the KV heads; the attn-/mlp-output streams are replicated
-full-width on every rank.
+full-width on every rank (`replicate_hidden=True`).
 """
 
 from typing import cast
@@ -13,13 +13,10 @@ from typing import cast
 import torch
 from torch import nn
 
-from vllm.distributed import (
-    get_tensor_model_parallel_rank,
-    get_tensor_model_parallel_world_size,
-)
+from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.models.inkling.amd.sconv_swa_attn import (
+from .sconv_swa_attn import (
     InklingConvState,
     InklingSconvMetadata,
 )
@@ -28,17 +25,6 @@ from .ops.linear import linear_k_groups
 from .ops.sconv import short_conv
 
 K_STREAM, V_STREAM, ATTN_STREAM, MLP_STREAM = range(4)
-
-
-class Inkling2ConvState(InklingConvState):
-    """Inkling v1's conv state with the hidden streams replicated: each rank
-    spreads the full hidden width over its local KV heads (the NVIDIA
-    state's `replicate_hidden`)."""
-
-    def __init__(self, *, hidden_size: int, **kwargs) -> None:
-        # The v1 state divides the hidden width over the KV heads of all ranks.
-        tp_size = get_tensor_model_parallel_world_size()
-        super().__init__(hidden_size=hidden_size * tp_size, **kwargs)
 
 
 def conv_metadata(owner: InklingConvState) -> InklingSconvMetadata | None:
@@ -124,22 +110,26 @@ class Inkling2ShortConv(nn.Module):
         addend: torch.Tensor | None = None,
         residual: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
+        owner: InklingConvState | None = None,
     ) -> torch.Tensor:
         """Static conv of `x`; with `addend`, returns `(residual + addend)
-        + conv(x)` accumulated in fp32 (written to `out` if given)."""
+        + conv(x)` accumulated in fp32 (written to `out` if given). `owner`
+        overrides the conv-state cache (a loop pass after the first)."""
         assert not self.dynamic
-        m = conv_metadata(self.owner)
+        if owner is None:
+            owner = self.owner
+        m = conv_metadata(owner)
         if m is None:
             # No conv state (profile run): skip the conv, keep the residual sum.
             if addend is not None:
                 acc = addend.float() if residual is None else residual + addend.float()
                 x = (acc + x.to(addend.dtype).float()).to(addend.dtype)
             return x if out is None else out.copy_(x)
-        offset, width = self.owner.stream_ranges[self.stream]
+        offset, width = owner.stream_ranges[self.stream]
         return short_conv(
             x,
             self.conv_weight,
-            self.owner.kv_cache,
+            owner.kv_cache,
             positions,
             m.block_table,
             m.seq_idx,
@@ -150,4 +140,36 @@ class Inkling2ShortConv(nn.Module):
             addend,
             residual,
             out,
+        )
+
+    def conv_mix(
+        self,
+        x,
+        positions,
+        out,
+        stack,
+        last,
+        queries,
+        norm,
+        addend=None,
+        residual=None,
+        sp=None,
+        halo=0,
+        prefix_align=0,
+        owner=None,
+    ):
+        # Conservative unfused path: preserve every bf16 rounding boundary.
+        if sp is not None:
+            raise NotImplementedError("ROCm Inkling2 sequence parallelism")
+        from .ops.attn_res import attn_res
+
+        self(x, positions, addend=addend, residual=residual, out=out, owner=owner)
+        return attn_res(
+            stack,
+            out if last is None else last,
+            None if last is None else out,
+            queries,
+            None if norm is None else norm.weight,
+            0.0 if norm is None else norm.eps,
+            True,
         )
