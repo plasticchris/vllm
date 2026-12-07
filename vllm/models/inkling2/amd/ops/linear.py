@@ -1,11 +1,13 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""bf16 linears as the reference `linear`: fp32 accumulation in ordered
-1024-wide K groups."""
+"""Portable ordered 1024-wide bf16 GEMM partials."""
 
 import torch
-
 from vllm.triton_utils import tl, triton
+
+
+def linear(x, weight, out=None):
+    if out is None:
+        return torch.nn.functional.linear(x, weight)
+    return torch.mm(x, weight.t(), out=out)
 
 
 @triton.jit
@@ -23,8 +25,9 @@ def _k_group_tile(
     pid_m,
     pid_k,
 ):
-    # With SPLIT, each program computes one K group's partial; otherwise it
-    # sums the groups in order.
+    # Row tiles of at most 64 keep tl.dot on the same mma.sync instruction
+    # sequence as the reference's 16x32x32 tiling. With SPLIT, each program computes one
+    # K group's partial; otherwise it sums the groups in order.
     cols = pid_n * BN + tl.arange(0, BN)
     rows = pid_m * BM + tl.arange(0, BM)
     ks = tl.arange(0, 128)
@@ -34,7 +37,7 @@ def _k_group_tile(
     for g in tl.static_range(NUM_GROUPS):
         group = first + g
         partial = tl.zeros((BM, BN), tl.float32)
-        for tile in range(8):
+        for tile in range(tl.minimum(8, tl.cdiv(K - group * 1024, 128))):
             k = group * 1024 + tile * 128 + ks
             x = tl.load(
                 X + rows[:, None] * K + k[None, :],
@@ -56,17 +59,7 @@ def _k_group_tile(
 
 
 @triton.jit
-def _k_group_kernel(
-    X,
-    W,
-    Y,
-    M,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    SPLIT: tl.constexpr,
-):
+def _groups(X, W, Y, M, N: tl.constexpr, K: tl.constexpr):
     _k_group_tile(
         X,
         W,
@@ -74,80 +67,31 @@ def _k_group_kernel(
         M,
         N,
         K,
-        BM,
-        BN,
-        SPLIT,
+        16,
+        32,
+        True,
         tl.program_id(0),
         tl.program_id(1),
         tl.program_id(2),
     )
 
 
-@triton.jit
-def _k_group_sum_kernel(Partials, Y, MN, GROUPS: tl.constexpr, BLOCK: tl.constexpr):
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < MN
-    total = tl.load(Partials + offs, mask)
-    for group in range(1, GROUPS):
-        total = total + tl.load(Partials + group * MN + offs, mask)
-    tl.store(Y + offs, total, mask)
-
-
-def k_group_partials(
-    x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype = torch.float32
-) -> torch.Tensor:
-    """fp32 partials [G, T, N] of `x @ weight.T` whose in-order sum over G is
-    the reference `linear`. G is 1 (already summed, in `out_dtype`) when
-    there are enough rows to fill the GPU without splitting K."""
+def k_group_partials(x, weight, out_dtype=torch.float32, launch_dependents=False):
     assert x.is_contiguous() and weight.is_contiguous()
-    tokens, hidden = x.shape
+    m, k = x.shape
     n = weight.shape[0]
-    block_m = 16 if tokens <= 128 else 64
-    block_n = 32 if tokens <= 16 else 64 if tokens <= 256 else 128
-    groups = triton.cdiv(hidden, 1024)
-    split = groups > 1 and tokens < 4096
-    out = torch.empty(
-        (groups if split else 1, tokens, n),
-        dtype=torch.float32 if split else out_dtype,
-        device=x.device,
-    )
-    grid = (
-        triton.cdiv(n, block_n),
-        triton.cdiv(tokens, block_m),
-        groups if split else 1,
-    )
-    _k_group_kernel[grid](
-        x,
-        weight,
-        out,
-        tokens,
-        n,
-        hidden,
-        block_m,
-        block_n,
-        split,
-        num_warps=4 if block_n <= 64 else 8,
-        # Two stages of the largest tiles fit in the LDS of gfx942 (64 KB) and
-        # gfx950 (160 KB).
-        num_stages=2,
-        enable_fp_fusion=False,
-    )
+    groups = triton.cdiv(k, 1024)
+    out = torch.empty((groups, m, n), dtype=torch.float32, device=x.device)
+    if m:
+        _groups[(triton.cdiv(n, 32), triton.cdiv(m, 16), groups)](
+            x, weight, out, m, n, k, num_warps=4, num_stages=1, enable_fp_fusion=False
+        )
     return out
 
 
-def linear_k_groups(
-    x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype = torch.float32
-) -> torch.Tensor:
-    """`x @ weight.T` for bf16 `x` [T, K] and `weight` [N, K].
-
-    Each 1024-wide K group is accumulated in fp32 and the partials are summed in
-    order, as in the reference `linear`.
-    """
-    partials = k_group_partials(x, weight, out_dtype)
-    if partials.shape[0] == 1:
-        return partials[0]
-    out = torch.empty(partials.shape[1:], dtype=out_dtype, device=x.device)
-    _k_group_sum_kernel[(triton.cdiv(out.numel(), 1024),)](
-        partials, out, out.numel(), partials.shape[0], 1024
-    )
-    return out
+def linear_k_groups(x, weight, out_dtype=torch.float32):
+    partials = k_group_partials(x, weight)
+    out = partials[0]
+    for i in range(1, partials.shape[0]):
+        out = out + partials[i]
+    return out.to(out_dtype)

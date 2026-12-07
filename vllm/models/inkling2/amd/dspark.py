@@ -3,8 +3,9 @@
 """Inkling2 DSpark draft (`mtp.safetensors`): an anchor plus mask block run
 through a small dense transformer over DFlare-mixed target-feature K/V, then a
 recurrent (`rnn_hidden`) Markov head. Numerics follow the reference
-implementation's draft (RMSNorms as flashinfer's, bf16 logits)."""
+implementation's draft (flashinfer RMSNorms, bf16 logits)."""
 
+import os
 from collections.abc import Iterable
 from typing import cast
 
@@ -14,6 +15,7 @@ from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
@@ -30,10 +32,12 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionBackend,
-    FlashAttentionImpl,
     FlashAttentionMetadata,
 )
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+    triton_reshape_and_cache_flash,
+)
 
 from ..configs import Inkling2DSparkConfig
 from ..speculator_config import Inkling2DSparkSpeculatorConfig
@@ -46,7 +50,7 @@ from .ops.dspark import (
     rope_,
     silu_and_mul,
 )
-from .ops.norm import fused_add_rms_norm, rms_norm
+from .ops.linear import linear
 
 
 class _RMSNorm(nn.Module):
@@ -58,18 +62,49 @@ class _RMSNorm(nn.Module):
     def forward(
         self, x: torch.Tensor, residual: torch.Tensor | None = None
     ) -> torch.Tensor:
+        from .ops.norm import rms_norm
+
         if residual is None:
-            return rms_norm(x, self.weight, self.eps)
-        # In place: residual += x; x = norm(residual), from the unrounded sum.
-        fused_add_rms_norm(x, residual, self.weight, self.eps)
+            return rms_norm(x, self.weight, self.eps, out_dtype=x.dtype)
+        summed = residual.float() + x.float()
+        residual.copy_(summed.to(residual.dtype))
+        x.copy_(rms_norm(summed, self.weight, self.eps, out_dtype=x.dtype))
         return x
 
 
-def all_reduce_add_rmsnorm(
-    x: torch.Tensor, residual: torch.Tensor, norm: _RMSNorm
-) -> torch.Tensor:
-    """In place: `residual += all_reduce(x); x = norm(residual)`."""
+def all_reduce_add_rmsnorm(x, residual, norm):
     return norm(tensor_model_parallel_all_reduce(x), residual)
+
+
+class Inkling2DraftCache(Attention):
+    def get_kv_cache_config(self, vllm_config):
+        from dataclasses import replace
+
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            DFlashSlidingWindowManager,
+            SlidingWindowManager,
+        )
+
+        layer = super().get_kv_cache_config(vllm_config)
+        assert layer is not None
+        spec = replace(layer.spec, leyline_position_encoding="rotary")
+        if layer.manager_cls is DFlashSlidingWindowManager:
+            # Inkling accepts opt-in per-request Leyline splices. A splice can
+            # resume at an interior donor boundary, whereas upstream's special
+            # draft policy backs only the tail of each prefill chunk. Preserve
+            # the ordinary SWA ownership contract for this model's rotary KV.
+            params = layer.manager_config.params
+            return replace(
+                layer,
+                spec=spec,
+                manager_config=SlidingWindowManager.config(
+                    sliding_window=params.sliding_window,
+                    extra_retained_tokens=params.extra_retained_tokens,
+                    bounded_replay=params.bounded_replay,
+                    rebuilt_by_replay=params.rebuilt_by_replay,
+                ),
+            )
+        return replace(layer, spec=spec)
 
 
 class Inkling2DraftSelfAttention(nn.Module):
@@ -117,7 +152,7 @@ class Inkling2DraftSelfAttention(nn.Module):
         # Owns the paged KV cache only; the same spec as the target's layers
         # (the scheduler keeps the last sliding_window_size positions before
         # the block, which is what the draft reads).
-        self.attn = Attention(
+        self.attn = Inkling2DraftCache(
             self.num_heads,
             self.head_dim,
             self.head_dim**-0.5,
@@ -145,13 +180,25 @@ class Inkling2DraftSelfAttention(nn.Module):
     def _write_kv(
         self, k: torch.Tensor, v: torch.Tensor, slot_mapping: torch.Tensor
     ) -> None:
-        impl = cast(FlashAttentionImpl, self.attn.impl)
-        impl.do_kv_cache_update(self.attn, k, v, self.attn.kv_cache, slot_mapping)
+        # The Flash backend describes this cache's layout, not its execution
+        # backend. Its cache writer can be unavailable on ROCm (notably in
+        # profiling/dummy forwards), so use the platform's strided Triton op.
+        keys, values = self.attn.kv_cache.transpose(1, 2).split(self.head_dim, dim=-1)
+        triton_reshape_and_cache_flash(
+            k,
+            v,
+            keys,
+            values,
+            slot_mapping,
+            self.attn.kv_cache_dtype,
+            self.attn._k_scale,
+            self.attn._v_scale,
+        )
 
     def forward(
         self, positions: torch.Tensor, x: torch.Tensor, cos_sin_cache: torch.Tensor
     ) -> torch.Tensor:
-        qkv = nn.functional.linear(x, self.qkv_proj.weight)
+        qkv = linear(x, self.qkv_proj.weight)
         qk_norm_rope_(
             qkv,
             positions,
@@ -176,7 +223,7 @@ class Inkling2DraftSelfAttention(nn.Module):
             )
             num_reqs = min(q.shape[0] // self.block, md.seq_lens.shape[0])
             num_tokens = num_reqs * self.block
-            # The plan's 0 (query tiles, for longer blocks) is one split
+            # The plan's 0 (FA4, for very large target batches) is one split
             # here.
             num_splits = max(
                 1,
@@ -200,8 +247,9 @@ class Inkling2DraftSelfAttention(nn.Module):
                 block=self.block,
                 window=self.window,
                 num_splits=num_splits,
+                max_seq_len=md.max_seq_len,
             )
-        return nn.functional.linear(out, self.o_proj.weight)
+        return linear(out, self.o_proj.weight)
 
     def store_context_kv(
         self,
@@ -210,7 +258,7 @@ class Inkling2DraftSelfAttention(nn.Module):
         cos_sin_cache: torch.Tensor,
         slot_mapping: torch.Tensor | None,
     ) -> None:
-        k, v = nn.functional.linear(context, self.kv_proj_ctx.weight).split(
+        k, v = linear(context, self.kv_proj_ctx.weight).split(
             [self.kv_size, self.kv_size], -1
         )
         k = self.k_norm_ctx(k.reshape(-1, self.head_dim))
@@ -239,8 +287,8 @@ class Inkling2DraftMLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = silu_and_mul(nn.functional.linear(x, self.gate_up_proj.weight))
-        return nn.functional.linear(x, self.down_proj.weight)
+        x = silu_and_mul(linear(x, self.gate_up_proj.weight))
+        return linear(x, self.down_proj.weight)
 
 
 class Inkling2DraftLayer(nn.Module):
@@ -366,10 +414,29 @@ class Inkling2DSparkDecoder(nn.Module):
         # fp32 [cos | sin] table, read directly by the draft's RoPE kernels.
         self.cos_sin_cache = get_rope(
             config.head_dim,
-            max_position=max_model_len,
+            # Draft mask positions may extend past the last accepted token.
+            # Padding is internal only; the engine's native context cap stays.
+            max_position=max_model_len + config.draft_block_size,
             rope_parameters={"rope_type": "default", "rope_theta": config.rope_theta},
             dtype=torch.float32,
         ).cos_sin_cache
+        # Publish each draft cache's own rotary contract for mixed-model
+        # Leyline copies. Target attention and conv caches are non-rotary.
+        inv_freq = 1.0 / (
+            config.rope_theta
+            ** (
+                torch.arange(
+                    0,
+                    config.head_dim,
+                    2,
+                    dtype=torch.float32,
+                    device=self.cos_sin_cache.device,
+                )
+                / config.head_dim
+            )
+        )
+        for layer in self.layers:
+            layer.self_attn.attn.leyline_rope_inv_freq = inv_freq
         # Shared with the target model (see Inkling2DSparkModel.attach_target).
         self.embed_tokens: nn.Module | None = None
         self.embed_norm: nn.Module | None = None
@@ -396,7 +463,7 @@ class Inkling2DSparkDecoder(nn.Module):
         return all_reduce_add_rmsnorm(x, residual, self.norm)
 
 
-class Inkling2DSparkModel(nn.Module):  # unref: ignore[unused-class]
+class Inkling2DSparkModel(nn.Module):
     """DSpark draft for Inkling2; plugged in by `Inkling2DSparkSpeculator`."""
 
     # The speculator this is a draft model of (see SpeculativeDraftModel).
@@ -501,7 +568,7 @@ class Inkling2DSparkModel(nn.Module):  # unref: ignore[unused-class]
     def compute_base_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """TP-local bf16 base logits (bf16 GEMM, as the reference)."""
         assert self.lm_head is not None
-        return nn.functional.linear(hidden_states, self.lm_head.weight)
+        return linear(hidden_states, self.lm_head.weight)
 
     def markov_step(
         self, state: torch.Tensor, prev_tokens: torch.Tensor, context: torch.Tensor
@@ -521,7 +588,19 @@ class Inkling2DSparkModel(nn.Module):  # unref: ignore[unused-class]
         self, base_logits: torch.Tensor, bias: torch.Tensor
     ) -> torch.Tensor:
         """`markov_logits(...).argmax(-1)`, NaN as -inf."""
-        return greedy_argmax(self.markov_logits(base_logits, bias))
+        if os.environ.get("INKLING_FAST_DRAFT_ARGMAX", "0") != "1":
+            return greedy_argmax(self.markov_logits(base_logits, bias))
+        from .ops.argmax import gathered_argmax, local_argmax_pair
+
+        # Apply the SAME bf16 softcap before choosing maxima: taking argmax
+        # before this rounding would change tie behavior at saturation.
+        logits = add_softcap(base_logits, bias, self.config.final_logit_softcapping)
+        width = logits.shape[-1]
+        offset = get_tp_group().rank_in_group * width
+        valid = max(0, min(width, self.config.vocab_size - offset))
+        pairs = local_argmax_pair(logits, offset, valid)
+        pairs = tensor_model_parallel_all_gather(pairs, dim=-1)
+        return gathered_argmax(pairs)
 
     def map_draft_to_target(self, draft_ids: torch.Tensor) -> torch.Tensor:
         return draft_ids

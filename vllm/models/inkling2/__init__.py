@@ -45,7 +45,7 @@ _MODULES = {
 }
 # ROCm has no looped model: `amd/model.py` names the loop architecture and
 # rejects looped checkpoints.
-_AMD_MODULES = {**_MODULES, "Inkling2LoopForConditionalGeneration": "model"}
+_AMD_MODULES = _MODULES.copy()
 
 __all__ = [
     "Inkling2DSparkModel",

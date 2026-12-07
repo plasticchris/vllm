@@ -3,7 +3,7 @@
 """Inkling2 short convolution over a paged sliding-window conv-state cache.
 
 The cache (`[num_blocks, H, N, D]`, see `InklingConvState` in
-`vllm/models/inkling2/amd/sconv.py`) stores each stream's conv input at every
+`vllm/models/inkling2/nvidia/sconv.py`) stores each stream's conv input at every
 absolute position. Per token, one launch writes the current input to its slot
 and convolves the `W` taps ending at its position: taps inside this forward
 are read from `x`, earlier taps from the paged cache, and taps before
@@ -24,7 +24,7 @@ RMS-normalizes V per head and writes both to the paged KV cache.
 
 import torch
 
-from vllm.models.inkling2.amd.ops.norm import qr_clip_rel_tokens
+from .norm import qr_clip_rel_tokens, rsqrt
 from vllm.triton_utils import tl, triton
 
 
@@ -218,7 +218,7 @@ def _conv(
     """Store the current inputs to the cache; return `y` in fp32.
 
     With `CACHE_FIRST` (static W=4 conv), the taps from earlier steps are
-    loaded before `x`.
+    loaded before waiting on the producer of `x` (PDL).
     """
     tc_mask = t_mask[:, None] & c_mask[None, :]
     slot = tl.load(slot_ptr + toff, mask=t_mask, other=-1)
@@ -334,12 +334,11 @@ def _sconv_kernel(
     first = tl.program_id(0) * BT
     tile_reads_cache = True
     if SKIP_IDLE_CACHE:
-        # Request starts are non-decreasing over real tokens, and padding
-        # tokens have start 0: no token of the tile is among the first W - 1
-        # of its request unless the largest start is after first - (W - 1).
-        rows = first + tl.arange(0, BT)
-        starts = tl.load(qstart_ptr + rows, mask=rows < T, other=0)
-        tile_reads_cache = tl.max(starts, axis=0) > first - (W - 1)
+        # Request starts are non-decreasing: no token of the tile is among the
+        # first W - 1 of its request unless the last token's request starts
+        # after first - (W - 1).
+        last = tl.minimum(first + BT, T) - 1
+        tile_reads_cache = tl.load(qstart_ptr + last) > first - (W - 1)
     toff = first + tl.arange(0, BT)
     coff = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     C = H * WS
@@ -487,7 +486,7 @@ def shift_rel_proj(rel_proj: torch.Tensor, is_local: bool) -> torch.Tensor:
     return torch.cat([proj.masked_fill(outside[:, None], 0), pad], 1).contiguous()
 
 
-@triton.jit(do_not_specialize_on_alignment=["T"])
+@triton.jit
 def _attn_prologue_kernel(
     k_ptr,  # [T, H * D] K projection
     v_ptr,  # [T, H * D] V projection
@@ -550,11 +549,13 @@ def _attn_prologue_kernel(
     BLOCK_HQ: tl.constexpr,
     BLOCK_E: tl.constexpr,
     QR_TOKENS: tl.constexpr,
+    FUSE_QR: tl.constexpr,
 ):
+    # The decode attention kernel prefetches cached keys meanwhile.
     # Programs (tile, head, 0 | 1) run the K | V conv of one KV head; programs
     # (tile, head, 2) clip q of QR_TOKENS of the tile's tokens and programs
     # (tile, head, 3 + c) their r and column block c of the relative logits.
-    if tl.program_id(2) >= 2:
+    if FUSE_QR and tl.program_id(2) >= 2:
         if tl.program_id(1) * QR_TOKENS < BT:
             qr_clip_rel_tokens(
                 tl.program_id(0) * BT + tl.program_id(1) * QR_TOKENS,
@@ -629,6 +630,71 @@ def _attn_prologue_kernel(
             DYNAMIC,
             BT,
         )
+
+
+@triton.jit
+def _qr_rel_kernel(
+    q_ptr,
+    r_ptr,
+    q_scale_ptr,
+    r_scale_ptr,
+    tau_ptr,
+    rel_proj_ptr,
+    q_out_ptr,
+    rel_out_ptr,
+    seq_idx_ptr,
+    cu_seqlens_q_ptr,
+    seq_lens_ptr,
+    T,
+    stride_q,
+    stride_r,
+    clip_threshold,
+    rel_threshold,
+    clip_eps,
+    HQ: tl.constexpr,
+    D: tl.constexpr,
+    D_REL: tl.constexpr,
+    E: tl.constexpr,
+    SHIFT_W: tl.constexpr,
+    HAS_TAU: tl.constexpr,
+    BLOCK_HQ: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    QR_TOKENS: tl.constexpr,
+):
+    # Runs alongside the K/V conv launch (`_attn_prologue_kernel` without
+    # FUSE_QR), which started it after its own grid dependency wait; waiting
+    # for that launch before exiting keeps the KV cache written for the
+    # attention that follows.
+    qr_clip_rel_tokens(
+        tl.program_id(0) * QR_TOKENS,
+        QR_TOKENS,
+        tl.program_id(1) - 1,
+        T,
+        q_ptr,
+        r_ptr,
+        q_scale_ptr,
+        r_scale_ptr,
+        tau_ptr,
+        rel_proj_ptr,
+        q_out_ptr,
+        rel_out_ptr,
+        seq_idx_ptr,
+        cu_seqlens_q_ptr,
+        seq_lens_ptr,
+        stride_q,
+        stride_r,
+        clip_threshold,
+        rel_threshold,
+        clip_eps,
+        HQ,
+        D,
+        D_REL,
+        E,
+        SHIFT_W,
+        HAS_TAU,
+        BLOCK_HQ,
+        BLOCK_E,
+    )
 
 
 @triton.jit
@@ -723,10 +789,10 @@ def _kv_conv_tile(
     y = y.to(k_ptr.dtype.element_ty).to(tl.float32)
     sum_sq = tl.sum(y * y, axis=1)
     if is_v:
-        y = y * tl.rsqrt(tl.div_rn(sum_sq, D) + norm_eps)[:, None]
+        y = y * rsqrt(tl.div_rn(sum_sq, D) + norm_eps)[:, None]
         cache = value_cache_ptr
     else:
-        norm = tl.where(sum_sq > 0, sum_sq * tl.rsqrt(sum_sq), 0.0)
+        norm = tl.where(sum_sq > 0, sum_sq * rsqrt(sum_sq), 0.0)
         y = y * tl.minimum(tl.div_rn(clip_threshold, norm + clip_eps), 1.0)[:, None]
         cache = key_cache_ptr
     kv_slot = tl.load(kv_slot_ptr + toff, mask=t_mask, other=-1)
@@ -739,6 +805,22 @@ def _kv_conv_tile(
         + d_idx[None, :]
     )
     tl.store(dst, y.to(cache.dtype.element_ty), mask=(kv_slot >= 0)[:, None])
+
+
+# From this many tokens, q/r run in their own launch (8 tokens per program)
+# beside the K/V convs (8 per program): the fused launch's one-token q/r
+# programs dominate prefill.
+_PROLOGUE_SPLIT_MIN_TOKENS = 2048
+
+
+def _prologue_block_t(num_tokens: int) -> int:
+    return 8 if num_tokens >= _PROLOGUE_SPLIT_MIN_TOKENS else 4
+
+
+def _prologue_qr_tokens(num_tokens: int) -> int:
+    """Tokens per program of the separate q/r launch, or 0 to run q/r in the
+    K/V conv launch."""
+    return 8 if num_tokens >= _PROLOGUE_SPLIT_MIN_TOKENS else 0
 
 
 def attention_prologue(
@@ -778,10 +860,9 @@ def attention_prologue(
     Writes the L2-clipped `q * q_scale` to `q_out` and the relative logits
     of the clipped `r * r_scale` to `rel_out` (with `tau`, clipped values
     are rounded, then scaled by the fp32 per-token `tau`). `rel_proj` is
-    the `shift_rel_proj` table; the logits come out sheared as
-    `rel_attention` reads them for a varlen launch over all tokens (`(T +
-    128, HQ, extent + 256)`) from the per-request `cu_seqlens_q` and
-    `seq_lens`. Runs the
+    the `shift_rel_proj` table; the logits come out sheared as tml_fa4 reads
+    them for a varlen launch over all tokens (`(T + 128, HQ, extent +
+    256)`) from the per-request `cu_seqlens_q` and `seq_lens`. Runs the
     K/V short convolutions, clips K, RMS-normalizes V and inserts both into
     the KV cache (tokens with `kv_slot_mapping < 0` skip the write).
 
@@ -820,8 +901,14 @@ def attention_prologue(
     else:
         width = k_weight.shape[1]
         dyn_strides = (0, 0)
-    block_t = 4
-    grid = (triton.cdiv(num_tokens, block_t), num_heads, 3 + (extent + 256) // block_e)
+    block_t = _prologue_block_t(num_tokens)
+    qr_tokens = _prologue_qr_tokens(num_tokens)
+    qr_blocks = 1 + (extent + 256) // block_e
+    grid = (
+        triton.cdiv(num_tokens, block_t),
+        num_heads,
+        2 + (0 if qr_tokens else qr_blocks),
+    )
     _attn_prologue_kernel[grid](
         k,
         v,
@@ -884,6 +971,38 @@ def attention_prologue(
         BLOCK_HQ=max(triton.next_power_of_2(num_q_heads), 16),
         BLOCK_E=block_e,
         QR_TOKENS=triton.cdiv(block_t, num_heads),
+        FUSE_QR=not qr_tokens,
         num_warps=4,
         enable_fp_fusion=False,
     )
+    if qr_tokens:
+        _qr_rel_kernel[(triton.cdiv(num_tokens, qr_tokens), qr_blocks)](
+            q,
+            r,
+            q_scale,
+            r_scale,
+            tau,
+            rel_proj,
+            q_out,
+            rel_out,
+            seq_idx,
+            cu_seqlens_q,
+            seq_lens,
+            num_tokens,
+            q.stride(0),
+            r.stride(0),
+            clip_threshold,
+            rel_threshold,
+            clip_eps,
+            HQ=num_q_heads,
+            D=head_dim,
+            D_REL=d_rel,
+            E=extent,
+            SHIFT_W=rel_proj.shape[2],
+            HAS_TAU=tau is not None,
+            BLOCK_HQ=max(triton.next_power_of_2(num_q_heads), 16),
+            BLOCK_E=block_e,
+            QR_TOKENS=qr_tokens,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
