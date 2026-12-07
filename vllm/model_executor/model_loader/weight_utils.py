@@ -254,7 +254,7 @@ def get_quant_config(
             # Inkling2's per-tensor precisions are only in hf_quant_config.json.
             model_config.quantization == "inkling2" and "model" not in hf_quant_config
         ):
-            pass  # fall through to file-based loading below
+            pass  # fall through to per-tensor file-based metadata below
         else:
             return make_checkpoint_config(hf_quant_config)
 

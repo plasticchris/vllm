@@ -20,6 +20,10 @@ if TYPE_CHECKING:
     VLLM_NCCL_SO_PATH: str | None = None
     LD_LIBRARY_PATH: str | None = None
     VLLM_ROCM_SLEEP_MEM_CHUNK_SIZE: int = 256
+    VLLM_ROCM_QSA_ALL_BLOCKS: bool = True
+    VLLM_ROCM_QSA_PREFILL_TUNED: bool = False
+    VLLM_ROCM_QSA_LOGITS_WORKSPACE_MIB: int = 128
+    VLLM_WORKER_MEMORY_FRACTION: float = 1.0
     LOCAL_RANK: int = 0
     CUDA_VISIBLE_DEVICES: str | None = None
     VLLM_ENGINE_READY_TIMEOUT_S: int = 600
@@ -149,6 +153,7 @@ if TYPE_CHECKING:
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
+    VLLM_ROCM_INKLING_PEER_PUSH_MAX_ROWS: int = 0
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
     VLLM_ROCM_MUSE_MOE_ONLINE_QUANT: str = ""
     VLLM_ROCM_MUSE_SP_MIN_TOKENS: int = 1024
@@ -783,6 +788,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # library file in the locations specified by `LD_LIBRARY_PATH`
     "LD_LIBRARY_PATH": lambda: os.environ.get("LD_LIBRARY_PATH", None),
     # flag to control the chunk size (in MB) for sleeping memory allocations under ROCm
+    # Per-worker allocator ceiling; 1.0 retains the existing allocation policy.
+    "VLLM_WORKER_MEMORY_FRACTION": lambda: float(
+        os.getenv("VLLM_WORKER_MEMORY_FRACTION", "1.0")
+    ),
+    # gfx1100 QSA selection shortcut and opt-in bounded-memory prefill policy.
+    "VLLM_ROCM_QSA_ALL_BLOCKS": lambda: (
+        os.getenv("VLLM_ROCM_QSA_ALL_BLOCKS", "1") == "1"
+    ),
+    "VLLM_ROCM_QSA_PREFILL_TUNED": lambda: (
+        os.getenv("VLLM_ROCM_QSA_PREFILL_TUNED", "0") == "1"
+    ),
+    "VLLM_ROCM_QSA_LOGITS_WORKSPACE_MIB": lambda: int(
+        os.getenv("VLLM_ROCM_QSA_LOGITS_WORKSPACE_MIB", "128")
+    ),
     "VLLM_ROCM_SLEEP_MEM_CHUNK_SIZE": lambda: int(
         os.environ.get("VLLM_ROCM_SLEEP_MEM_CHUNK_SIZE", "256")
     ),
@@ -1356,6 +1375,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # CudaCommunicator on ROCm. Also enables AITER AG/RS for DP communication.
     "VLLM_ROCM_USE_AITER_CUSTOM_AR": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_CUSTOM_AR", "True").lower() in ("true", "1")
+    ),
+    # Inkling-only, same-host gfx1100 TP4. 0=off, 8=one/eight rows,
+    # 32=also accept 32 rows. Requires the optional built peer-push module.
+    "VLLM_ROCM_INKLING_PEER_PUSH_MAX_ROWS": lambda: int(
+        os.getenv("VLLM_ROCM_INKLING_PEER_PUSH_MAX_ROWS", "0")
     ),
     # Muse Spark on ROCm: dtype of the TP reduction before the post-expert norm.
     "VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE": lambda: os.getenv(

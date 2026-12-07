@@ -916,6 +916,11 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       message(STATUS
         "Building fused KDA chunk for HIP archs: ${FUSED_KDA_CHUNK_HIP_ARCHS}")
     endif()
+    set(FUSED_GDN_DECODE_HIP_SRC
+      "csrc/gdn/fused_gdn_decode_kernel_rocm.cu")
+    list(APPEND VLLM_STABLE_EXT_SRC "${FUSED_GDN_DECODE_HIP_SRC}")
+    message(STATUS
+      "Building fused GDN decode for HIP archs: ${VLLM_GPU_ARCHES}")
   endif()
 
   message(STATUS "Enabling C_stable extension.")
@@ -946,6 +951,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       CUTLASS_ENABLE_DIRECT_CUDA_DRIVER_CALL=1)
   elseif(VLLM_GPU_LANG STREQUAL "HIP")
     target_compile_definitions(_C_stable_libtorch PRIVATE USE_ROCM)
+    if(FUSED_GDN_DECODE_HIP_SRC)
+      target_compile_definitions(_C_stable_libtorch PRIVATE
+        VLLM_ENABLE_FUSED_GDN_DECODE=1)
+    endif()
   endif()
 
   # On ROCm, _C_stable_libtorch calls raw HIP APIs (e.g. hipGetDevice in
@@ -1172,7 +1181,19 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/skinny_gemms_swmmac.cu"
     "csrc/rocm/skinny_gemms_wvsplitk.cu"
     "csrc/rocm/skinny_gemms_wvsplitkrc.cu"
-    "csrc/rocm/skinny_gemms_wvsplitkq.cu")
+    "csrc/rocm/skinny_gemms_wvsplitkq.cu"
+    "csrc/rocm/skinny_gemms_int8.cu"
+    "csrc/rocm/skinny_gemms_int8_3_4.cu"
+    "csrc/rocm/skinny_gemms_int8_5_6.cu"
+    "csrc/rocm/skinny_gemms_int8_7_8.cu"
+    "csrc/rocm/skinny_gemms_int8_9_10.cu"
+    "csrc/rocm/skinny_gemms_int8_11_12.cu"
+    "csrc/rocm/skinny_gemms_int8_13_14.cu"
+    "csrc/rocm/skinny_gemms_int8_15_16.cu"
+    "csrc/rocm/skinny_gemms_int8_17_18.cu"
+    "csrc/rocm/skinny_gemms_int8_19_20.cu"
+    "csrc/rocm/skinny_gemms_int8_21_22.cu"
+    "csrc/rocm/skinny_gemms_int8_23_24.cu")
 
   # The int4 and int8 skinny GEMMs are instantiated one unit per N_in (a
   # template over N_in, see skinny_gemms_int{4,8}.h): with the whole op in one
@@ -1290,6 +1311,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   set(VLLM_ROCM_EXT_SRC
     "csrc/rocm/torch_bindings.cpp"
     ${VLLM_SKINNY_SRC}
+    "csrc/rocm/wmma_w4a16.cu"
     "csrc/rocm/attention_dispatch.cu"
     ${VLLM_ATTENTION_PAGED_ATTN_SRC})
 
@@ -1311,6 +1333,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   list(FILTER VLLM_SKINNY_ARCHES EXCLUDE REGEX "gfx1250")
   if(VLLM_SKINNY_ARCHES)
     message(STATUS "Building skinny_gemms for archs: ${VLLM_SKINNY_ARCHES}")
+# VLLM_SKINNY_SRC was set earlier (line 1631); no re-set here.
     hipify_sources_target(VLLM_SKINNY_HIP_SRCS _rocm_C_skinny "${VLLM_SKINNY_SRC}")
     unset(_VLLM_LAST_HIPIFY_TARGET)
     add_library(_rocm_C_skinny OBJECT ${VLLM_SKINNY_HIP_SRCS})
