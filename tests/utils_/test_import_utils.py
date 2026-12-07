@@ -94,6 +94,22 @@ class TestHasModule:
         ):
             assert _has_module("fake_parent.child") is False
 
+    def test_missing_dotted_parent_is_not_a_broken_install(self):
+        with patch("vllm.utils.import_utils.logger.warning") as warn:
+            assert _has_module("nonexistent_module_xyz_12345.child") is False
+            warn.assert_not_called()
+
+    def test_find_spec_preserves_warning_for_unrelated_dependency(self):
+        with (
+            patch(
+                "vllm.utils.import_utils.importlib.util.find_spec",
+                side_effect=ModuleNotFoundError(name="missing_native_dependency"),
+            ),
+            patch("vllm.utils.import_utils.logger.warning") as warn,
+        ):
+            assert _has_module("some_installed_parent.child") is False
+            warn.assert_called_once()
+
     def test_result_is_cached(self):
         """Verify the @cache decorator prevents repeated imports."""
         _has_module("json")  # prime the cache
