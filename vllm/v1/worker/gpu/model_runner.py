@@ -18,6 +18,7 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -49,6 +50,8 @@ from vllm.distributed.aux_output_connector.worker import (
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
+    get_tp_group,
+    is_global_first_rank,
     single_pp_stage,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -255,6 +258,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.output_copy_stream = new_d2h_stream(self.device)
         if current_platform.is_confidential_compute():
             install_conf_compute_copy_patches()
+        self.inkling_peer_push = None
+        if peer_rows := envs.VLLM_ROCM_INKLING_PEER_PUSH_MAX_ROWS:
+            from vllm.distributed.device_communicators.gfx1100_peer_push import (
+                create_inkling_peer_push,
+            )
+
+            tp = get_tp_group()
+            if tp.inkling_peer_push is not None:
+                raise RuntimeError("Inkling peer push requires one GPU model runner per TP group")
+            self.inkling_peer_push = create_inkling_peer_push(
+                vllm_config, tp, self.device, peer_rows
+            )
+            tp.inkling_peer_push = self.inkling_peer_push
 
         # Pipeline parallelism.
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
@@ -1374,15 +1390,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Add new blocks and update num_computed_tokens for the existing requests.
         reqs = scheduler_output.scheduled_cached_reqs
         num_computed_tokens_np = self.req_states.num_computed_tokens_np
+        from vllm.v1.attention.ops.leyline_relative import splice_jump_request_ids
+        jump_requests = splice_jump_request_ids(scheduler_output)
+        staged_jump = False
         for req_id, num_computed_tokens, req_new_block_ids in zip(
             reqs.req_ids, reqs.num_computed_tokens, reqs.new_block_ids
         ):
             req_index = self.req_states.req_id_to_index[req_id]
             num_computed_tokens_np[req_index] = num_computed_tokens
+            if req_id in jump_requests:
+                # Only an explicit splice jump may override the GPU counter;
+                # ordinary async decode/rejection updates remain GPU-owned.
+                self.req_states.num_computed_tokens.stage_write_elem(
+                    req_index, num_computed_tokens
+                )
+                staged_jump = True
             if req_new_block_ids is not None:
                 self.block_tables.append_block_ids(
                     req_index, req_new_block_ids, overwrite=False
                 )
+
+        if staged_jump:
+            self.req_states.num_computed_tokens.apply_write()
 
         # Update CPU num_computed_prefill_tokens.
         np.minimum(
@@ -1405,6 +1434,102 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
             )
+
+        # Apply Leyline-style in-place RoPE delta rotations on spliced KV blocks.
+        if getattr(scheduler_output, "kv_cache_rope_rotations", None):
+            inv_freq, is_neox = self._resolve_rope_inv_freq()
+            if inv_freq is not None:
+                from vllm.v1.attention.ops.leyline_rope import (
+                    apply_kv_cache_rope_rotations_inplace,
+                )
+
+                apply_kv_cache_rope_rotations_inplace(
+                    self.compilation_config.static_forward_context,
+                    self.kv_cache_config.num_blocks,
+                    scheduler_output.kv_cache_rope_rotations,
+                    inv_freq=inv_freq,
+                    is_neox_style=is_neox,
+                )
+
+        # Leyline hybrid §2b: fused copy+rotate splices of donor full-attention
+        # KV into the target suffix slots, run with this step's execution so the
+        # tail-prefill forward reads the spliced KV. Runs AFTER the plain CoW
+        # block copies and BEFORE the Mamba boundary-state transplant and the
+        # phase-3 Mamba preprocess, so the continuation sees both the spliced
+        # KV and the transplanted recurrent state. Only set when
+        # kv_splice_mode == "amortize"; off by default.
+        if getattr(scheduler_output, "kv_cache_block_splices", None):
+            from vllm.v1.core.leyline_relative import is_relative_topology
+            if is_relative_topology(self.kv_cache_config):
+                from vllm.v1.attention.ops.leyline_relative import apply_relative_splices
+                apply_relative_splices(
+                    self.compilation_config.static_forward_context,
+                    self.kv_cache_config, scheduler_output.kv_cache_block_splices)
+            else:
+                inv_freq, is_neox = self._resolve_rope_inv_freq()
+                if inv_freq is None:
+                    raise RuntimeError("Hybrid splice requires resolvable RoPE frequencies")
+                from vllm.v1.attention.ops.leyline_rope import (
+                    apply_kv_cache_block_splices_inplace,
+                )
+
+                apply_kv_cache_block_splices_inplace(
+                    self.compilation_config.static_forward_context,
+                    self.kv_cache_config.num_blocks,
+                    scheduler_output.kv_cache_block_splices,
+                    inv_freq=inv_freq,
+                    is_neox_style=is_neox,
+                )
+
+        # Apply Leyline hybrid-splice Mamba boundary-state transplants: whole-block
+        # CoW of the donor GDN state into the target's splice-point slot, run
+        # after zeroing + CoW copies and BEFORE the phase-3 Mamba boundary
+        # migration (preprocess_state) so the migration kernel never sees an
+        # empty destination. No-op when the step has no transplants (the common
+        # case: mode off / no Mamba model / no splice).
+        mamba_state_transplants = getattr(
+            scheduler_output, "mamba_state_transplants", None
+        )
+        if mamba_state_transplants:
+            from vllm.v1.worker.mamba_utils import (
+                apply_mamba_state_transplants,
+                stage_mamba_state_idx_guard,
+            )
+
+            apply_mamba_state_transplants(
+                self.kv_cache_config,
+                self.compilation_config.static_forward_context,
+                mamba_state_transplants,
+            )
+            # Align-mode A6 clobber guard: stage _mamba_state_idx_gpu[req] to the
+            # transplant column so the phase-3 migration kernel's per-request
+            # pre-copy fast-exits (src_col == new_state_idx == target_idx) instead
+            # of copying a stale/null state over the freshly transplanted one.
+            # Non-align modes have no _mamba_state_idx_gpu tensor (CPU-only dict),
+            # so this is a no-op there and the request's state column (the
+            # manager's) is unchanged by the transplant.
+            state_idx = getattr(self.model_state, "_mamba_state_idx_gpu", None)
+            req_index = getattr(self.req_states, "req_id_to_index", None)
+            if state_idx is not None and req_index is not None:
+                stage_mamba_state_idx_guard(
+                    state_idx, req_index, mamba_state_transplants
+                )
+
+    def _resolve_rope_inv_freq(self) -> tuple[torch.Tensor | None, bool]:
+        cached = getattr(self, "_cached_rope_inv_freq", None)
+        if cached is not None:
+            return cached
+        from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
+
+        for mod in self.model.modules():
+            if isinstance(mod, RotaryEmbeddingBase):
+                inv_freq = mod._compute_inv_freq(mod.base).to(
+                    device=self.device, dtype=torch.float32
+                )
+                is_neox = bool(getattr(mod, "is_neox_style", True))
+                self._cached_rope_inv_freq = (inv_freq, is_neox)
+                return self._cached_rope_inv_freq
+        return None, True
 
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput, dummy_run: bool
@@ -2175,6 +2300,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.step_timing.forward_start()
 
+        # [asgard 2026-11-08] Which execution mode does the step actually take?
+        # Dispatch hit FULL (no misses logged) yet the live kernel trace is 100%
+        # eager, so log the mode at the decision point, throttled per shape.
+        if not dummy_run and os.getenv("VLLM_CG_DISPATCH_DEBUG", "1") not in (
+            "0", "false", "no"
+        ):
+            _shape = (batch_desc.cg_mode, batch_desc.num_tokens, batch_desc.num_reqs)
+            _counts = getattr(self, "_cg_run_counts", None)
+            if _counts is None:
+                self._cg_run_counts = _counts = {}
+            _n = _counts.get(_shape, 0) + 1
+            _counts[_shape] = _n
+            if _n == 1 or _n % 4096 == 0:
+                logger.info(
+                    "[asgard-cg] run step #%d: mode=%s toks=%d reqs=%s uniform=%s "
+                    "(dummy=%s profile=%s)",
+                    _n, batch_desc.cg_mode, batch_desc.num_tokens,
+                    batch_desc.num_reqs, uniform_tok_count,
+                    dummy_run, is_profile,
+                )
+
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
@@ -2391,6 +2537,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             copy_stream=self.output_copy_stream,
             check_ep_fault=self.check_ep_fault,
             pending_aux_output=pending_aux_output,
+            inkling_peer_push=self.inkling_peer_push,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
@@ -2435,6 +2582,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if self.speculator is not None:
             assert self.sampler is not None
+            if getattr(self, "_last_runtime_speculative_steps", None) != num_spec_tokens:
+                if is_global_first_rank():
+                    logger.info(
+                        "MRV2 speculative depth: K=%d requests=%d",
+                        num_spec_tokens,
+                        input_batch.num_reqs,
+                    )
+                self._last_runtime_speculative_steps = num_spec_tokens
             if isinstance(self.speculator, DraftModelSpeculator):
                 self.speculator.prepare_propose(
                     input_batch, num_sampled, num_rejected, self.sampler
@@ -2574,6 +2729,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # https://github.com/ROCm/rocm-systems/issues/13018
             CUDAGraphWrapper.clear_all_graphs()
             BreakableCUDAGraphWrapper.clear_all_graphs()
+        if self.inkling_peer_push is not None:
+            get_tp_group().inkling_peer_push = None
+            self.inkling_peer_push.close()
+            self.inkling_peer_push = None
         if self.aux_output_connector is not None:
             self.aux_output_connector.close()
         set_offloader(None)
@@ -2662,8 +2821,7 @@ class ExecuteModelState(NamedTuple):
 
 
 class BatchReqState(NamedTuple):
-    """CPU request state for a scheduled batch, in batch (sorted) order."""
-
+    # CPU request state for a scheduled batch, in batch order.
     req_ids: list[str]
     num_scheduled_tokens: np.ndarray  # [num_reqs]
     # May be less than scheduler_output.total_num_scheduled_tokens:

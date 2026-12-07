@@ -135,9 +135,19 @@ class Request:
                 self.kv_cache_report_mode = sampling_params.extra_args.get(
                     "kv_cache_report_mode", "incremental"
                 )
+                self.kv_splice_directives = sampling_params.extra_args.get(
+                    "kv_splice_directives"
+                )
+                self.kv_splice_donor_tokens = sampling_params.extra_args.get(
+                    "kv_splice_donor_tokens"
+                )
             else:
                 self.kv_cache_report_mode = "incremental"
+                self.kv_splice_directives = None
+                self.kv_splice_donor_tokens = None
         else:
+            self.kv_splice_directives = None
+            self.kv_splice_donor_tokens = None
             raise ValueError("sampling_params and pooling_params can't both be unset")
 
         # An int32 ndarray from the frontends is copied, not read per token.
@@ -243,13 +253,35 @@ class Request:
         # from the first block they don't cover. Hidden from the cyclic GC: it
         # only holds bytes, one per block.
         self.block_hashes: list[BlockHash] = gc_untrack(block_hashes or [])
+        self.donor_block_hashes: list[BlockHash] | None = None
+        self.leyline_splice_checked = False
+        self.leyline_splice_plan = None
+        self.kv_splice_stats: dict[str, int | str] = {}
         # Store the block hasher without binding self to avoid creating a
         # reference cycle (Request -> partial -> Request) that prevents
         # immediate garbage collection via reference counting.
         self._block_hasher: Callable[[Request], list[BlockHash]] | None = block_hasher
         self.update_block_hashes()
+        if (
+            self._block_hasher is not None
+            and self.kv_splice_donor_tokens
+            and isinstance(self.kv_splice_donor_tokens, list)
+        ):
+            saved_all = self._all_token_ids
+            saved_view = self.all_token_ids
+            saved_hashes = self.block_hashes
+            try:
+                self._all_token_ids = list(self.kv_splice_donor_tokens)
+                self.all_token_ids = ConstantList(self._all_token_ids)
+                self.block_hashes = []
+                self.donor_block_hashes = self._block_hasher(self)
+            finally:
+                self._all_token_ids = saved_all
+                self.all_token_ids = saved_view
+                self.block_hashes = saved_hashes
 
         self.prefix_cache_hit_limit = self.get_prefix_cache_hit_limit()
+        self.skip_reading_prefix_cache = self.get_skip_reading_prefix_cache()
 
         # Used for streaming
         self.resumable = resumable
@@ -367,6 +399,19 @@ class Request:
         # KV connector hits are not bounded by prefix_cache_hit_limit, so a
         # bounded request reuses only the local prefix cache.
         return self.prefix_cache_hit_limit is not None
+
+    def get_skip_reading_prefix_cache(self) -> bool:
+        if (
+            self.sampling_params is not None
+            and self.sampling_params.skip_reading_prefix_cache is not None
+        ):
+            return self.sampling_params.skip_reading_prefix_cache
+        elif (
+            self.pooling_params is not None
+            and self.pooling_params.skip_reading_prefix_cache is not None
+        ):
+            return self.pooling_params.skip_reading_prefix_cache
+        return False
 
     def get_prefix_cache_hit_limit(self) -> int | None:
         """Number of leading tokens that may be read from the prefix cache:
