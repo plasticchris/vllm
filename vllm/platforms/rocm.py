@@ -538,8 +538,13 @@ def _get_backend_priorities(
             ]
 
     backends = []
-    # Keep ROCM_ATTN disabled for KV connectors until connector transfer
-    # semantics are validated for its asymmetric native K/V cache views.
+    # ROCM_PREFER_TRITON_ATTN=1 front-loads TRITON_ATTN (3D segmented flash-
+    # decoding / split-KV) ahead of ROCM_ATTN, whose decode/prefix kernels
+    # serialize over KV and cliff on long context.
+    if os.environ.get("ROCM_PREFER_TRITON_ATTN") == "1":
+        backends.append(AttentionBackendEnum.TRITON_ATTN)
+    # ROCM_ATTN uses (2, num_blocks, ...) KV cache layout which is
+    # incompatible with KV connectors that require blocks-first layout.
     if not use_kv_connector:
         backends.append(AttentionBackendEnum.ROCM_ATTN)
     if rocm_aiter_ops.is_mha_enabled():
@@ -661,6 +666,7 @@ class RocmPlatform(Platform):
         "awq_marlin",  # will be overwritten with awq
         "gptq",
         "auto_gptq",
+        "inc",  # AutoRound mixed-precision (delegates to gptq/awq kernels)
         "fp8",
         "deepseek_v4_fp8",
         "compressed-tensors",
@@ -673,6 +679,7 @@ class RocmPlatform(Platform):
         "modelopt",
         "modelopt_fp4",
         "modelopt_mxfp8",
+        "inkling2",  # Dedicated checkpoint-packed ROCm implementation.
         "modelopt_mixed",
         "modelopt_int8",
         "fp8_per_tensor",
@@ -751,11 +758,14 @@ class RocmPlatform(Platform):
         # TODO: Make this explicit in the selector in a future PR.
         if is_encoder_decoder and AttentionBackendEnum.ROCM_ATTN in backend_priorities:
             backend_priorities.remove(AttentionBackendEnum.ROCM_ATTN)
-        # On gfx1201 and gfx1100, prefer TRITON_ATTN over ROCM_ATTN. An
-        # fp8_e5m2 KV cache keeps ROCM_ATTN: Attention rejects fp8_e5m2 for
-        # backends that take an fp8 query, as TRITON_ATTN does on gfx1201.
+        # Keep gfx1100 on ROCM_ATTN by default: promoting TRITON_ATTN
+        # regressed the Asgard Qwen hybrid long-context production workload
+        # (short-prompt canaries did not catch it). Explicit backend selection
+        # and ROCM_PREFER_TRITON_ATTN=1 still opt in through the existing paths.
+        # Preserve upstream's gfx1201 preference. An fp8_e5m2 KV cache keeps
+        # ROCM_ATTN because TRITON_ATTN takes an fp8 query on gfx1201.
         if (
-            (on_gfx1201() or on_gfx1100())
+            on_gfx1201()
             and AttentionBackendEnum.ROCM_ATTN in backend_priorities
             and AttentionBackendEnum.TRITON_ATTN in backend_priorities
             and attn_selector_config.kv_cache_dtype != "fp8_e5m2"
@@ -1280,8 +1290,10 @@ class RocmPlatform(Platform):
 
     @classmethod
     def use_custom_allreduce(cls) -> bool:
-        # We only enable custom allreduce for MI300 series
-        return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
+        # MI300 series (gfx94/gfx95, XGMI) and RDNA3 dGPUs (gfx11, PCIe P2P).
+        # RDNA3 has no XGMI, so peer access is over PCIe; CustomAllreduce takes
+        # the graph-buffer copy path there for correct cudagraph replay.
+        return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95", "gfx11"])
 
     @classmethod
     def opaque_attention_op(cls) -> bool:
