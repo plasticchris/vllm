@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen4Exp model."""
 
+import os
 from collections.abc import Iterable
 from itertools import islice
 
@@ -88,6 +89,15 @@ from .specialized_decode.runtime import build_specialized_decode
 # Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
 # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
 _QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
+
+
+def _make_vocab_logits_processor(vocab_size: int) -> LogitsProcessor:
+    if os.environ.get("QWEN4_VOCAB_SKINNY", "1") != "1":
+        return LogitsProcessor(vocab_size)
+
+    from .vocab_skinny import Qwen4SkinnyVocabLogitsProcessor
+
+    return Qwen4SkinnyVocabLogitsProcessor(vocab_size)
 
 
 def without_modelopt_fp4(
@@ -297,12 +307,19 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
             if input_ids is None or query_start_loc is None or ngram_context is None:
                 raise RuntimeError("PLE inputs were not prepared")
-            hidden_states = self.ple(
+            # PLE owns a CPU-resident embedding lookup and request-shaped state.
+            # Keep the complete layer outside Inductor so those host transfers and
+            # symbolic request dimensions do not enter the compiled GPU graph.
+            ple_output = torch.empty_like(hidden_states)
+            torch.ops.vllm.qwen4_exp_amd_ple(
                 hidden_states,
                 input_ids,
                 query_start_loc,
                 ngram_context,
+                ple_output,
+                self.ple.prefix,
             )
+            hidden_states = hidden_states + ple_output
 
         # Fuse a pending combine with this HC module's mix when possible.
         if prev_block_output is not None and prev_injection is not None:
@@ -744,7 +761,7 @@ class Qwen4ExpForCausalLM(
             )
         else:
             self.lm_head = PPMissingLayer()
-        self.logits_processor = LogitsProcessor(config.vocab_size)
+        self.logits_processor = _make_vocab_logits_processor(config.vocab_size)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )

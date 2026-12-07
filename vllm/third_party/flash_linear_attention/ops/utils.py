@@ -12,6 +12,7 @@ import functools
 import logging
 import os
 from collections.abc import Callable
+from contextvars import ContextVar
 from enum import Enum
 from typing import Any, Literal
 
@@ -27,6 +28,120 @@ COMPILER_MODE = os.getenv("FLA_COMPILER_MODE") == "1"
 FLA_CI_ENV = os.getenv("FLA_CI_ENV") == "1"
 
 SUPPRESS_LEVEL = int(os.getenv("GDN_RECOMPUTE_SUPPRESS_LEVEL", "0"))
+
+# Qualified gfx1100 long-prefill scope; set to 0 to use the stock configs.
+_QWEN4_FIXED = os.getenv("QWEN4_GDN_FIXED_FLA", "1") == "1"
+_FLA_MINIMAL = os.getenv("FLA_AUTOTUNE_MINIMAL", "0") == "1"
+_qwen4_fixed_scope = ContextVar("qwen4_fixed_fla", default=False)
+# Existing, benchmarked configurations: (compile-time kwargs, warps, stages).
+_QWEN4_FIXED_CONFIGS = {
+    "chunk_gated_delta_rule_fwd_kernel_h_blockdim64": ({"BV": 32}, 4, 2),
+    "chunk_fwd_kernel_o": ({"BK": 32, "BV": 32}, 2, 2),
+    "chunk_scaled_dot_kkt_fwd_kernel": ({"BK": 32}, 2, 2),
+    "chunk_local_cumsum_scalar_kernel": ({}, 4, 3),
+    "merge_16x16_to_64x64_inverse_kernel": ({}, 2, 2),
+    "recompute_w_u_fwd_kernel": ({}, 8, 4),
+}
+
+
+def _qwen4_fixed_shape(q, k, v, g, beta, initial_state, cu_seqlens) -> bool:
+    if not (
+        _QWEN4_FIXED and _FLA_MINIMAL and q.is_cuda
+        and q.shape == k.shape == (1, 3264, 4, 128)
+        and v.shape == (1, 3264, 8, 128)
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and g.shape == beta.shape == (1, 3264, 8)
+        and g.dtype == beta.dtype == torch.float32
+        and initial_state is not None
+        and initial_state.shape == (1, 8, 128, 128)
+        and initial_state.dtype == torch.float32
+        and cu_seqlens is not None and cu_seqlens.shape == (2,)
+        and current_platform.is_rocm()
+    ):
+        return False
+    from vllm.platforms.rocm import on_gfx1100
+
+    return on_gfx1100()
+
+
+@functools.cache
+def _log_qwen4_fixed_fla():
+    logger.info("Qwen4 gfx1100 GDN prefill using six fixed FLA configurations")
+
+
+@contextlib.contextmanager
+def qwen4_fixed_fla_scope(q, k, v, g, beta, initial_state, cu_seqlens):
+    active = _qwen4_fixed_shape(q, k, v, g, beta, initial_state, cu_seqlens)
+    if active:
+        _log_qwen4_fixed_fla()
+    token = _qwen4_fixed_scope.set(active)
+    try:
+        yield
+    finally:
+        _qwen4_fixed_scope.reset(token)
+
+# --- ROCm startup workaround -------------------------------------------------
+# FLA @triton.autotune kernels enumerate BK x BV x num_warps x num_stages
+# configs (often 12-24 each). On ROCm every config is compiled via make_amdgcn,
+# which is very slow, so first-time startup of a model with many linear-attention
+# layers (e.g. qwen3_5_moe: 30 GDN layers) effectively never finishes. When
+# FLA_AUTOTUNE_MINIMAL=1 we keep only the first config per kernel: one compile
+# instead of N, startup drops from never to ~1-2 min. Runtime perf is slightly
+# below the tuned optimum but correct. All FLA ops do from vllm.triton_utils
+# import triton (this same object) before importing this module, so patching
+# triton.autotune here applies to every FLA kernel decorated afterwards.
+if _FLA_MINIMAL:
+    _fla_orig_autotune = triton.autotune
+
+    def _fla_minimal_autotune(*args, **kwargs):
+        cfgs = kwargs.get("configs")
+        if cfgs is not None and len(cfgs) > 1:
+            kwargs["configs"] = list(cfgs)[:1]
+        stock = _fla_orig_autotune(*args, **kwargs)
+        if not _QWEN4_FIXED or not cfgs or not current_platform.is_rocm():
+            return stock
+        from vllm.platforms.rocm import on_gfx1100
+
+        if not on_gfx1100():
+            return stock
+
+        def decorate(fn):
+            py = getattr(fn, "fn", fn)
+            if not getattr(py, "__module__", "").startswith("vllm.third_party.flash_linear_attention."):
+                return stock(fn)
+            name = getattr(py, "__name__", "")
+            if name not in _QWEN4_FIXED_CONFIGS:
+                return stock(fn)
+            compile_kwargs, warps, stages = _QWEN4_FIXED_CONFIGS[name]
+            matching = [cfg for cfg in cfgs if cfg.kwargs == compile_kwargs
+                        and cfg.num_warps == warps and cfg.num_stages == stages
+                        and cfg.num_ctas == 1 and cfg.maxnreg is None
+                        and cfg.ir_override is None]
+            if len(matching) != 1:
+                raise RuntimeError(f"Missing or ambiguous fixed FLA config for {name}")
+            baseline = stock(fn)
+            fixed = _fla_orig_autotune(*args, **(kwargs | {"configs": matching}))(fn)
+
+            class ScopedKernel:
+                arg_names = baseline.arg_names
+
+                def run(self, *args, **kwargs):
+                    kernel = fixed if _qwen4_fixed_scope.get() else baseline
+                    return kernel.run(*args, **kwargs)
+
+                def __getitem__(self, grid):
+                    return (fixed if _qwen4_fixed_scope.get() else baseline)[grid]
+
+            return ScopedKernel()
+
+        return decorate
+
+    triton.autotune = _fla_minimal_autotune
+    logger.warning(
+        "FLA_AUTOTUNE_MINIMAL=1: capping FLA triton autotune to 1 config/kernel "
+        "(faster ROCm startup, slightly suboptimal kernel perf)"
+    )
+# ----------------------------------------------------------------------------
 
 # Default chunk size used across FLA triton kernels (kda, chunk, chunk_o, etc.)
 FLA_CHUNK_SIZE = 64

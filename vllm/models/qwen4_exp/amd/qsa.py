@@ -492,15 +492,6 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             value_cache = value_cache.view(fp8_dtype)
         if query.dtype not in _QSA_DTYPES:
             raise NotImplementedError("Qwen4Exp QSA requires BF16 or FP16 queries")
-        if key_cache.dtype not in _QSA_DTYPES and (
-            layer._k_scale_float != 1.0 or layer._v_scale_float != 1.0
-        ):
-            raise NotImplementedError(
-                "Qwen4Exp QSA with an FP8 KV cache requires unit scales on "
-                "the AMD path (the NVIDIA port's host-side dequant fold is "
-                "not yet ported here). Use bf16 KV caches or unit scales."
-            )
-
         from .ops.qsa import qsa_sparse_paged_attention
 
         qsa_sparse_paged_attention(
@@ -511,6 +502,9 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             attn_metadata.block_table,
             token_to_req,
             output[:num_tokens],
+            k_scale=getattr(layer, "_k_scale", None),
+            v_scale=getattr(layer, "_v_scale", None),
+            max_query_len=attn_metadata.max_query_len,
         )
         return output
 

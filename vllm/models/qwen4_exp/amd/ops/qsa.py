@@ -6,22 +6,99 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from types import ModuleType
 
 import torch
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import get_cdna_version
+from vllm.platforms.rocm import get_cdna_version, on_gfx1100
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.v1.attention.ops.triton_unified_attention import _cast_kv_tile
 
-_LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
+logger = init_logger(__name__)
+
+
+def _qsa_logits_workspace_bytes(mib: int) -> int:
+    if not 1 <= mib <= 128:
+        raise ValueError("VLLM_ROCM_QSA_LOGITS_WORKSPACE_MIB must be in [1, 128]")
+    return mib * 1024 * 1024
+
+
+# Long prefills are row-tiled without changing selected indices. For very long
+# contexts one row can itself exceed this budget; do not claim a hard bound.
+# Default remains the historical 128MiB. A smaller value is opt-in.
+_LOGITS_WORKSPACE_BYTES = _qsa_logits_workspace_bytes(
+    envs.VLLM_ROCM_QSA_LOGITS_WORKSPACE_MIB
+)
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 # CDNA version -> (max rows, BLOCK_N, warps) for scoring single-row decode
 # row by row. Up to max rows this beats the tiled kernel; measured with the
 # 168-page decode table on MI300X and MI325X (CDNA3) and MI355X (CDNA4).
 _ROWS_KERNEL_PROFILES = {3: (32, 32, 4), 4: (128, 128, 2)}
+
+# The gfx1100 torch top-k runs beside a full logits tile, so its temporaries
+# must fit the same small VRAM reserve as the native kernel's workspace.
+_TORCH_TOPK_SLICE_BYTES = 8 * 1024 * 1024
+# Qualified for gfx1100 FP8 prefill; set to 0 to restore the stock slice size.
+_QWEN4_QSA_PREFILL_TOPK16 = os.getenv("QWEN4_QSA_PREFILL_TOPK16", "1") == "1"
+# Short-context selection is a set-preserving fast path, not a smaller budget.
+# Retain a rollback switch because accumulation order can change roundoff.
+_QSA_ALL_BLOCKS_ENABLED = os.getenv("VLLM_ROCM_QSA_ALL_BLOCKS", "1") == "1"
+_QSA_RDNA3_PREFILL_TUNED = os.getenv("VLLM_ROCM_QSA_PREFILL_TUNED", "0") == "1"
+_QSA_PREFILL_ROWS = 128
+# Qualified on gfx1100 with FP8 KV; set to 0 to restore the stock launch.
+_QWEN4_GQA_PREFILL_W4 = os.getenv("QWEN4_GQA_PREFILL_W4", "1") == "1"
+
+
+def _qwen4_topk_slice_budget(
+    has_prefill: bool, q_dtype: torch.dtype, k_dtype: torch.dtype
+) -> int:
+    if _QWEN4_QSA_PREFILL_TOPK16 and has_prefill and on_gfx1100():
+        fp8 = current_platform.fp8_dtype()
+        if q_dtype == k_dtype == fp8:
+            return 16 * 1024 * 1024
+    return _TORCH_TOPK_SLICE_BYTES
+
+
+def _torch_top_k_per_row_decode(
+    logits: torch.Tensor,
+    visible_blocks: torch.Tensor,
+    indices: torch.Tensor,
+    topk: int,
+    *,
+    already_masked: bool = False,
+    slice_budget: int | None = None,
+) -> None:
+    """Stable gfx1100 replacement for the native ragged-row top-k.
+
+    Unless `already_masked`, masks `logits` in place. The paged scorer
+    already writes -inf outside each row's visible history: its caller can
+    avoid a redundant full score-plane mask (and its broadcast workspace).
+    Other callers retain the original masking contract by default.
+    """
+    num_rows, width = logits.shape
+    k = min(topk, width)
+    columns = None if already_masked else torch.arange(width, device=logits.device)
+    ranks = torch.arange(k, device=logits.device)
+    if slice_budget is None:
+        slice_budget = _TORCH_TOPK_SLICE_BYTES
+    rows_per_slice = max(1, slice_budget // max(width, 1))
+    indices[:num_rows].fill_(-1)
+    for start in range(0, num_rows, rows_per_slice):
+        end = min(start + rows_per_slice, num_rows)
+        row_ends = visible_blocks[start:end].to(torch.int64).clamp_(min=0, max=width)
+        rows = logits[start:end]
+        if columns is not None:
+            rows.masked_fill_(columns >= row_ends.unsqueeze(1), float("-inf"))
+        selected = rows.topk(k, dim=-1, sorted=True).indices
+        selected.masked_fill_(ranks >= row_ends.clamp(max=k).unsqueeze(1), -1)
+        indices[start:end, :k].copy_(selected)
+
 
 
 @triton.jit
@@ -75,9 +152,16 @@ def _qsa_mqa_paged_kernel(
     )
     if tl.program_id(1) == 0:
         tl.store(visible_blocks_ptr + rows, visible, mask=row_valid)
-    if tl.program_id(1) * BLOCK_N >= tl.max(tl.where(row_valid, visible, 0), axis=0):
-        return
     columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    if tl.program_id(1) * BLOCK_N >= tl.max(tl.where(row_valid, visible, 0), axis=0):
+        # The ROCm top-k consumes already-masked logits. Skipping the dot
+        # must not leave uninitialized values eligible for selection.
+        tl.store(
+            logits_ptr + rows[:, None] * stride_logits_row + columns[None, :],
+            -float("inf"),
+            mask=row_valid[:, None] & (columns[None, :] < num_columns),
+        )
+        return
     dims = tl.arange(0, BLOCK_D)
     logical_page = columns // PAGE_SIZE
     page_offset = columns % PAGE_SIZE
@@ -202,6 +286,11 @@ def _qsa_mqa_paged_rows_kernel(
     if tl.program_id(1) == 0:
         tl.store(visible_blocks_ptr + row, visible)
     if tl.program_id(1) * BLOCK_N >= visible:
+        tl.store(
+            logits_ptr + row * stride_logits_row + columns,
+            -float("inf"),
+            mask=columns < num_columns,
+        )
         return
     logical_page = columns // PAGE_SIZE
     page_offset = columns % PAGE_SIZE
@@ -335,6 +424,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     q_ptr,
     k_cache_ptr,
     v_cache_ptr,
+    k_scale_ptr,
+    v_scale_ptr,
     indices_ptr,
     block_table_ptr,
     token_to_req_ptr,
@@ -366,7 +457,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     NUM_TILES: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    IS_FP8: tl.constexpr,
+    KV_QUANT_MODE: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -439,14 +530,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             mask=valid[:, None],
             other=0.0,
         )
-        if IS_FP8:
-            # e4m3 -> Q dtype is exact; keep the QK dot in Q's dtype (an fp8
-            # QK dot measured slower and less accurate on the NVIDIA port).
-            keys = keys.to(query.dtype)
-            # Dequant V to fp16 for the PV dot: P <= 1 (online softmax) so
-            # fp16 has the range, its wider mantissa is more accurate, and
-            # the fp8->fp16 upcast with an fp16 PV dot is faster.
-            values = values.to(tl.float16)
+        keys = _cast_kv_tile(keys, query, k_scale_ptr, KV_QUANT_MODE)
+        values = _cast_kv_tile(values, query, v_scale_ptr, KV_QUANT_MODE)
         scores = tl.dot(query, keys)
         # Scaling scores avoids re-quantizing a scaled query to BF16.
         scores *= softmax_scale_log2
@@ -936,6 +1021,47 @@ def expand_qsa_block_indices_cuda(
     return out
 
 
+@triton.jit
+def _qsa_all_blocks_kernel(
+    positions,
+    lengths,
+    requests,
+    out,
+    stride_out_row,
+    stride_out_col,
+    NUM_REQUESTS: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+    RATIO: tl.constexpr,
+    WIDTH: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    column = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    req = tl.load(requests + row)
+    pos = tl.load(positions + row)
+    req_valid = (req >= 0) & (req < NUM_REQUESTS)
+    length = tl.load(
+        lengths + tl.maximum(0, tl.minimum(req, NUM_REQUESTS - 1)),
+        mask=req_valid,
+        other=0,
+    )
+    complete = tl.minimum(tl.minimum((pos + 1) // RATIO, length // RATIO), BLOCK_TOPK)
+    expanded = complete * RATIO
+    tail_start = ((pos + 1) // RATIO) * RATIO
+    tail_offset = column - expanded
+    is_full = column < expanded
+    is_tail = (column >= expanded) & (tail_offset < (pos + 1) % RATIO)
+    token = tl.where(is_full, column, tail_start + tail_offset)
+    valid = (
+        req_valid & (pos >= 0) & (is_full | is_tail) & (token >= 0) & (token < length)
+    )
+    tl.store(
+        out + row * stride_out_row + column * stride_out_col,
+        tl.where(valid, token, -1),
+        mask=column < WIDTH,
+    )
+
+
 _unit_scales: dict[tuple, torch.Tensor] = {}
 
 # AITER's FlyDSL scorer takes calls of more than this many rows (as in AITER's
@@ -1066,16 +1192,19 @@ def qsa_select_paged_tokens(
     token_topk: int,
     compress_ratio: int,
     out: torch.Tensor | None = None,
-    single_row_decode: bool = False,
     max_seq_len: int | None = None,
+    *,
+    single_row_decode: bool = False,
+    allow_all_blocks: bool = True,
     has_prefill: bool = False,
 ) -> torch.Tensor:
     """Score, select, and expand QSA indices without host synchronization.
 
-    `max_seq_len` bounds the scored columns to the batch's longest sequence;
-    without it every column of `page_table` is scored. `has_prefill` marks a
-    batch with prefill rows: AITER scores its calls of more than 256 rows
-    with its FlyDSL kernel when that takes them.
+    `max_seq_len` must bound every query's visible history, including MTP
+    verify rows. Below budget+ratio-1 every complete block is selected: emit
+    that set directly, without reading Q/K or allocating a score plane. The
+    caller still updates compressed keys and recurrent tails BEFORE selection.
+    AITER may use its FlyDSL scorer for large prefill chunks.
     """
     rows = q.shape[0]
     output_width = token_topk + compress_ratio - 1
@@ -1086,12 +1215,50 @@ def qsa_select_paged_tokens(
     if not rows:
         return out
 
-    columns = page_table.shape[1] * k_cache.shape[1]
-    if max_seq_len is not None:
-        columns = min(columns, -(-max_seq_len // compress_ratio))
+    if compress_ratio <= 0 or token_topk <= 0 or token_topk % compress_ratio:
+        raise ValueError("QSA requires a positive block-aligned token budget")
     block_topk = token_topk // compress_ratio
+    if (
+        allow_all_blocks
+        and _QSA_ALL_BLOCKS_ENABLED
+        and on_gfx1100()
+        and max_seq_len is not None
+        and 0 <= max_seq_len <= token_topk + compress_ratio - 1
+    ):
+        if sequence_lengths.ndim != 1 or sequence_lengths.numel() == 0:
+            raise ValueError("QSA selection requires request lengths")
+        _qsa_all_blocks_kernel[(rows, triton.cdiv(output_width, 256))](
+            query_positions,
+            sequence_lengths,
+            token_to_req,
+            out,
+            out.stride(0),
+            out.stride(1),
+            NUM_REQUESTS=sequence_lengths.numel(),
+            BLOCK_TOPK=block_topk,
+            RATIO=compress_ratio,
+            WIDTH=output_width,
+            TILE=256,
+            num_warps=4,
+        )
+        return out
+    capacity = page_table.shape[1] * k_cache.shape[1]
+    columns = capacity
+    if max_seq_len is not None:
+        # Score only columns reachable by this batch. Keep enough columns for
+        # fixed-width top-k output and align the scoring tile without reading
+        # beyond the physical page-table capacity.
+        live_columns = triton.cdiv(max_seq_len, compress_ratio)
+        live_columns = max(block_topk, triton.cdiv(live_columns, 32) * 32)
+        columns = min(capacity, live_columns)
     rows_per_chunk = max(1, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1))
     chunk_rows = min(rows, rows_per_chunk)
+    topk_slice_budget = _qwen4_topk_slice_budget(has_prefill, q.dtype, k_cache.dtype)
+    if (
+        topk_slice_budget > _TORCH_TOPK_SLICE_BYTES
+        and chunk_rows > max(1, _TORCH_TOPK_SLICE_BYTES // max(columns, 1))
+    ):
+        logger.info_once("Qwen4 FP8 gfx1100 prefill selected 16 MiB top-k slice budget")
     blocks_buffer = torch.empty(
         (chunk_rows, block_topk), dtype=torch.int32, device=q.device
     )
@@ -1158,7 +1325,16 @@ def qsa_select_paged_tokens(
             and current_platform.has_device_capability(90)
             and not current_platform.is_device_capability_family(120)
         )
-        if use_cooperative_topk:
+        if on_gfx1100():
+            _torch_top_k_per_row_decode(
+                logits,
+                visible_blocks,
+                blocks,
+                block_topk,
+                already_masked=True,
+                slice_budget=topk_slice_budget,
+            )
+        elif use_cooperative_topk:
             torch.ops._C.cooperative_topk(
                 logits,
                 visible_blocks,
@@ -1196,7 +1372,74 @@ def qsa_select_paged_tokens(
             token_topk,
             out[row_slice],
         )
+        # Drop each score tile before allocating the next. Rebinding in the
+        # next iteration evaluates the new allocation before releasing the old
+        # tensors, doubling live logits at chunk boundaries. GPU work uses the
+        # current stream, so the caching allocator handles reuse ordering.
+        del logits, visible_blocks
     return out
+
+
+def _qsa_attention_launch_config(
+    group_size: int,
+    base_programs: int,
+    use_fp8: bool,
+) -> tuple[int, int, int, int]:
+    """Return tile width, target splits, warps and stages for sparse GQA.
+
+    Keep launch policy separate from the kernel so bounded tuning can compare
+    configurations without changing cache layout or attention arithmetic.
+    """
+    if (
+        _QSA_RDNA3_PREFILL_TUNED
+        and on_gfx1100()
+        and group_size == 6
+        and 32 <= base_programs <= _QSA_PREFILL_ROWS
+    ):
+        return 16, 16, 2, 1
+    block_m = triton.next_power_of_2(group_size)
+    small_profile_limit = 8 if block_m <= 8 else 4
+    if base_programs <= small_profile_limit:
+        block_n, target_splits, partial_warps = 16, 64, 4
+    elif base_programs < 32:
+        block_n, target_splits, partial_warps = 16, 32, 4
+    elif base_programs <= 256:
+        block_n, target_splits, partial_warps = 64, 8, 2
+    elif base_programs <= 512:
+        block_n, target_splits, partial_warps = 64, 4, 2
+    else:
+        block_n, target_splits, partial_warps = 64, 1, 2
+    if use_fp8:
+        block_n = max(16, block_n // 2)
+    partial_stages = 1 if current_platform.is_rocm() else 2
+    return block_n, target_splits, partial_warps, partial_stages
+
+
+def _qwen4_gqa_prefill_warps(
+    policy: tuple[int, int, int, int],
+    *,
+    query_rows: int,
+    prefill_query_len: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    selection_width: int,
+    is_bf16: bool,
+    use_fp8: bool,
+) -> int:
+    """Use four warps only on the qualified large-query split-one path."""
+    if (
+        _QWEN4_GQA_PREFILL_W4
+        and use_fp8
+        and is_bf16
+        and 1024 <= prefill_query_len <= query_rows <= 4096
+        and (num_heads, num_kv_heads, head_dim, selection_width) == (4, 1, 256, 2051)
+        and policy == (32, 1, 2, 1)
+        and on_gfx1100()
+    ):
+        logger.info_once("Qwen4 gfx1100 FP8 sparse GQA prefill uses four warps")
+        return 4
+    return policy[2]
 
 
 def qsa_sparse_paged_attention(
@@ -1207,8 +1450,12 @@ def qsa_sparse_paged_attention(
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
     out: torch.Tensor | None = None,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
+    *,
+    max_query_len: int = 0,
 ) -> torch.Tensor:
-    """Run sparse GQA directly over paged bf16 or fp8 K/V caches."""
+    """Run sparse GQA over paged BF16 or scaled FP8-E4M3 K/V caches."""
     if not q.is_cuda or not HAS_TRITON:
         raise RuntimeError("paged QSA sparse attention requires a GPU and Triton")
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
@@ -1225,12 +1472,18 @@ def qsa_sparse_paged_attention(
         raise ValueError("QSA sparse attention requires valid grouped-query heads")
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
-    is_fp8 = k_cache.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
     assert q.dtype in (torch.bfloat16, torch.float16)
     assert k_cache.dtype == v_cache.dtype
-    assert is_fp8 or k_cache.dtype == q.dtype, (
-        "QSA sparse attention requires K/V in the query dtype or FP8-e4m3"
-    )
+    use_fp8 = k_cache.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+    if not use_fp8 and k_cache.dtype != q.dtype:
+        raise ValueError("QSA K/V cache must match query dtype or be FP8-E4M3")
+    if use_fp8:
+        if k_scale is None or v_scale is None:
+            raise ValueError("QSA FP8 K/V cache requires K and V scales")
+        if k_scale.numel() != 1 or v_scale.numel() != 1:
+            raise ValueError("QSA FP8 K/V cache expects scalar per-layer scales")
+        if k_scale.device != q.device or v_scale.device != q.device:
+            raise ValueError("QSA FP8 K/V scales must live on the query device")
     assert logical_indices.dtype == block_table.dtype == torch.int32
     assert token_to_req.dtype == torch.int32
     assert q.device == k_cache.device == v_cache.device
@@ -1249,44 +1502,85 @@ def qsa_sparse_paged_attention(
         return out
 
     group_size = q.shape[1] // k_cache.shape[2]
+    if (
+        _QSA_RDNA3_PREFILL_TUNED
+        and on_gfx1100()
+        and q.shape[1] == 6
+        and k_cache.shape[2] == 1
+        and q.shape[0] > _QSA_PREFILL_ROWS
+    ):
+        # A full 2048-row split16 launch needs ~192MiB of partials, too much
+        # beside the long-context cache. Window rows so scratch stays below
+        # 16MiB; each query still sees its entire original selected history.
+        for start in range(0, q.shape[0], _QSA_PREFILL_ROWS):
+            end = min(start + _QSA_PREFILL_ROWS, q.shape[0])
+            qsa_sparse_paged_attention(
+                q[start:end],
+                k_cache,
+                v_cache,
+                logical_indices[start:end],
+                block_table,
+                token_to_req[start:end],
+                out=out[start:end],
+                k_scale=k_scale,
+                v_scale=v_scale,
+            )
+        return out
     block_m = triton.next_power_of_2(group_size)
     base_programs = q.shape[0] * k_cache.shape[2]
-    cdna_version = get_cdna_version()
-    cdna_bf16 = cdna_version in (3, 4) and k_cache.dtype == torch.bfloat16
-    if cdna_bf16:
-        # tl.dot with fewer than 16 rows is slow on CDNA3/4; pad the head group.
-        block_m = max(block_m, 16)
-    small_profile_limit = 8 if block_m <= 8 else 4
+    if get_cdna_version() in (3, 4):
+        cdna_version = get_cdna_version()
+        cdna_bf16 = cdna_version in (3, 4) and k_cache.dtype == torch.bfloat16
+        if cdna_bf16:
+            # tl.dot with fewer than 16 rows is slow on CDNA3/4; pad the head group.
+            block_m = max(block_m, 16)
+        small_profile_limit = 8 if block_m <= 8 else 4
 
-    if cdna_bf16 and base_programs >= 32:
-        # Narrow tiles, one warp, and enough splits for about 2048 programs.
-        # CDNA4 decode prefers about 1024 programs with four warps.
-        block_n = 16
-        target_splits = min(16, triton.next_power_of_2(-(-2048 // base_programs)))
-        partial_warps = 2 if base_programs <= 128 else 1
-        if cdna_version == 4 and base_programs <= 128:
-            target_splits = triton.next_power_of_2(-(-1024 // base_programs))
-            partial_warps = 4
-    # The shared profiles were tuned on GB300 for the Qwen-Air TP1, TP2, and TP4
-    # attention shapes. Narrow tiles favor decode; wide tiles improve throughput
-    # for prefill.
-    elif base_programs <= small_profile_limit:
-        block_n, target_splits, partial_warps = 16, 64, 4
-    elif base_programs < 32:
-        block_n, target_splits, partial_warps = 16, 32, 4
-    elif base_programs <= 256:
-        block_n, target_splits, partial_warps = 64, 8, 2
-    elif base_programs <= 512:
-        block_n, target_splits, partial_warps = 64, 4, 2
+        if cdna_bf16 and base_programs >= 32:
+            # Narrow tiles, one warp, and enough splits for about 2048 programs.
+            # CDNA4 decode prefers about 1024 programs with four warps.
+            block_n = 16
+            target_splits = min(16, triton.next_power_of_2(-(-2048 // base_programs)))
+            partial_warps = 2 if base_programs <= 128 else 1
+            if cdna_version == 4 and base_programs <= 128:
+                target_splits = triton.next_power_of_2(-(-1024 // base_programs))
+                partial_warps = 4
+        # The shared profiles were tuned on GB300 for the Qwen-Air TP1, TP2, and TP4
+        # attention shapes. Narrow tiles favor decode; wide tiles improve throughput
+        # for prefill.
+        elif base_programs <= small_profile_limit:
+            block_n, target_splits, partial_warps = 16, 64, 4
+        elif base_programs < 32:
+            block_n, target_splits, partial_warps = 16, 32, 4
+        elif base_programs <= 256:
+            block_n, target_splits, partial_warps = 64, 8, 2
+        elif base_programs <= 512:
+            block_n, target_splits, partial_warps = 64, 4, 2
+        else:
+            block_n, target_splits, partial_warps = 64, 1, 2
+            if cdna_version in (3, 4):
+                # FP8 K/V on CDNA3 and CDNA4 is faster with one warp per program.
+                partial_warps = 1
+        # gfx942 and gfx950 have a 64 KiB LDS limit. One software-pipelining
+        # stage keeps the wide TP4 tile within that shared-memory budget.
+        partial_stages = 1 if current_platform.is_rocm() else 2
     else:
-        block_n, target_splits, partial_warps = 64, 1, 2
-        if cdna_version in (3, 4):
-            # FP8 K/V on CDNA3 and CDNA4 is faster with one warp per program.
-            partial_warps = 1
-    # gfx942 and gfx950 have a 64 KiB LDS limit. One software-pipelining
-    # stage keeps the wide TP4 tile within that shared-memory budget.
-    partial_stages = 1 if current_platform.is_rocm() else 2
+        block_n, target_splits, partial_warps, partial_stages = (
+            _qsa_attention_launch_config(group_size, base_programs, use_fp8)
+        )
 
+    if _QWEN4_GQA_PREFILL_W4:
+        partial_warps = _qwen4_gqa_prefill_warps(
+            (block_n, target_splits, partial_warps, partial_stages),
+            query_rows=q.shape[0],
+            prefill_query_len=max_query_len,
+            num_heads=q.shape[1],
+            num_kv_heads=k_cache.shape[2],
+            head_dim=head_dim,
+            selection_width=logical_indices.shape[1],
+            is_bf16=q.dtype == torch.bfloat16,
+            use_fp8=use_fp8,
+        )
     num_tiles = triton.cdiv(logical_indices.shape[1], block_n)
     # Avoid empty splits when the selection width is smaller than the profile.
     max_useful_splits = 1 << (num_tiles.bit_length() - 1)
@@ -1309,10 +1603,16 @@ def qsa_sparse_paged_attention(
         )
 
     partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
+    # Triton requires valid pointer arguments even when the BF16 compile-time
+    # branch removes all scale loads.
+    k_scale_arg = k_scale if use_fp8 else q
+    v_scale_arg = v_scale if use_fp8 else q
     _qsa_sparse_paged_gqa_splitk_kernel[partial_grid](
         q,
         k_cache,
         v_cache,
+        k_scale_arg,
+        v_scale_arg,
         logical_indices,
         block_table,
         token_to_req,
@@ -1344,7 +1644,7 @@ def qsa_sparse_paged_attention(
         NUM_TILES=num_tiles,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
-        IS_FP8=is_fp8,
+        KV_QUANT_MODE=1 if use_fp8 else 0,
         num_warps=partial_warps,
         num_stages=partial_stages,
     )
