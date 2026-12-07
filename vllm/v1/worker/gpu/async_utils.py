@@ -23,6 +23,7 @@ from vllm.v1.worker.utils import raise_if_nan_logits
 
 if TYPE_CHECKING:
     from vllm.distributed.aux_output_connector.worker import PendingAuxOutput
+    from vllm.distributed.device_communicators.gfx1100_peer_push import Gfx1100PeerPush
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
@@ -127,6 +128,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+        inkling_peer_push: "Gfx1100PeerPush | None" = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
@@ -190,6 +192,11 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 )
             if self._has_fault_gpu is not None:
                 self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
+            self._inkling_peer_fault = (
+                inkling_peer_push.snapshot_async()
+                if inkling_peer_push is not None
+                else None
+            )
             self.copy_event.record(copy_stream)
 
     def wait_for_stream(self, main_stream: torch.Stream) -> None:
@@ -200,10 +207,15 @@ class AsyncOutput(AsyncModelRunnerOutput):
     def get_output(self) -> ModelRunnerOutput:
         try:
             self.copy_event.synchronize()
+            if self._inkling_peer_fault is not None:
+                from vllm.distributed.device_communicators.gfx1100_peer_push import (
+                    check_peer_push_fault,
+                )
+
+                check_peer_push_fault(self._inkling_peer_fault)
         finally:
             if self.take_kv_transfer_results is not None:
-                # Include transfers that finished while the GPU ran this step.
-                # On failure, they are reported with the step's KV output.
+                # Report transfers even if this step fails.
                 self.take_kv_transfer_results(self.model_runner_output)
 
         # NOTE(woosuk): The following code is to ensure compatibility with

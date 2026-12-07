@@ -25,13 +25,21 @@ if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
-    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm.v1.core.kv_cache_utils import (
+        KVCacheBlockCopy,
+        KVCacheBlockRoPERotation,
+        KVCacheBlockSplice,
+        MambaStateTransplant,
+    )
     from vllm.v1.request import Request
 else:
     AuxOutputConnectorMetadata = object
     ECConnectorMetadata = object
     KVConnectorMetadata = object
     KVCacheBlockCopy = object
+    KVCacheBlockRoPERotation = object
+    KVCacheBlockSplice = object
+    MambaStateTransplant = object
     LoRARequest = object
     MultiModalFeatureSpec = object
     PoolingParams = object
@@ -325,6 +333,29 @@ class SchedulerOutput:
     # CoW copies to apply after zeroing new blocks and before forward.
     kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
 
+    # Leyline-style in-place RoPE delta rotations on cloned KV blocks.
+    kv_cache_rope_rotations: list[KVCacheBlockRoPERotation] | None = None
+
+    # Leyline hybrid splice (design §2b/§2d): offset-aware fused copy+rotate of
+    # donor full-attention KV ranges into the target's suffix blocks. Applied on
+    # the worker after the plain block copies and BEFORE the Mamba transplant /
+    # phase-3 preprocess, so the tail prefill forward reads the spliced KV.
+    kv_cache_block_splices: list[KVCacheBlockSplice] | None = None
+
+    # Leyline hybrid splice (design §2b/§2d): CoW of the donor Mamba (GDN)
+    # boundary-state block into the target's splice-point state slot. Applied on
+    # the worker before the phase-3 Mamba boundary migration so the tail
+    # prefill continues from the donor's recurrent state (and the align-mode
+    # state index is staged so the migration kernel does not clobber it, A6).
+    mamba_state_transplants: list[MambaStateTransplant] | None = None
+
+    # Engine-core-only timing metadata for adaptive prefill control.
+    scheduled_timestamp: float = 0.0
+    model_step_elapsed_ms: float = 0.0
+    high_prefill_load: bool = False
+    prefill_decode_overlap: bool = False
+    mamba_prefill_subblock_tokens: int | None = None
+    scheduled_prefill_tokens: int = 0
     # Explicit per-Mamba-group prefill checkpoint exports:
     # group_id -> {req_id: (query_offset, block_id)}.
     # None when no request exports a prefill checkpoint in this step.
