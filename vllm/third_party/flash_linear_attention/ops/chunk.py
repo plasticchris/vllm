@@ -16,7 +16,7 @@ from .chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
 from .cumsum import chunk_local_cumsum
 from .l2norm import l2norm_fwd
 from .solve_tril import solve_tril
-from .utils import FLA_CHUNK_SIZE, SUPPRESS_LEVEL, input_guard
+from .utils import FLA_CHUNK_SIZE, SUPPRESS_LEVEL, input_guard, qwen4_fixed_fla_scope
 from .wy_fast import recompute_w_u_fwd
 
 
@@ -261,21 +261,22 @@ def chunk_gated_delta_rule(
             )
     if scale is None:
         scale = k.shape[-1] ** -0.5
-    o, final_state = ChunkGatedDeltaRuleFunction.apply(
-        q,
-        k,
-        v,
-        g,
-        beta,
-        scale,
-        initial_state,
-        output_final_state,
-        cu_seqlens,
-        chunk_indices,
-        chunk_offsets,
-        use_qk_l2norm_in_kernel,
-        core_attn_out,
-        checkpoint_state,
-        checkpoint_offsets,
-    )
+    with qwen4_fixed_fla_scope(q, k, v, g, beta, initial_state, cu_seqlens):
+        o, final_state = ChunkGatedDeltaRuleFunction.apply(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale,
+            initial_state,
+            output_final_state,
+            cu_seqlens,
+            chunk_indices,
+            chunk_offsets,
+            use_qk_l2norm_in_kernel,
+            core_attn_out,
+            checkpoint_state,
+            checkpoint_offsets,
+        )
     return o, final_state
