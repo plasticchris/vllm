@@ -39,6 +39,11 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
   const at::cuda::OptionalCUDAGuard device_guard(device_of(in_a));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const int max_lds_len = get_lds_size() / 2;
+  // Asgard diagnostic override: auto / middle tier / big tier.
+  static const int wv_tier = []() {
+    const char* value = getenv("VLLM_WVSPLITK_TIER");
+    return value ? atoi(value) : 0;
+  }();
 
 // WVSPLITK_CFG_AC arguments are: (THRDS, WVPRGRP, YTILE, UNRL, N, A_CHUNK).
 //   THRDS   = wavefront width (32 on GFX11/GFX12, 64 on GFX9)
@@ -51,12 +56,13 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
   {                                                                           \
     dim3 block(_THRDS, _WVPRGRP);                                             \
     int __wvPrGrp = mindiv(M_in, CuCount * _YTILE, _WVPRGRP);                 \
-    if ((Kbp_in * N_in <= max_lds_len) && (M_in % _YTILE == 0))               \
+    if ((Kbp_in * N_in <= max_lds_len) && (M_in % _YTILE == 0) && !wv_tier)   \
       wvSplitK_hf_sml_<fptype, _THRDS, _YTILE, _WVPRGRP, _AC, _UNRL, _N>      \
           <<<grid, block, 0, stream>>>(K_in, Kap_in, Kbp_in, M_in, Bx_in,     \
                                        By_in, af4, bf4, biasf4, c, __wvPrGrp, \
                                        CuCount);                              \
-    else if (Kbp_in * N_in <= max_lds_len * 1.2)                              \
+    else if ((Kbp_in * N_in <= max_lds_len * 1.2 || wv_tier == 2) &&          \
+             wv_tier != 3 && (_N < 6 || wv_tier == 2))                        \
       wvSplitK_hf_<fptype, _THRDS, _YTILE, _WVPRGRP, _AC, _UNRL, _N>          \
           <<<grid, block, 0, stream>>>(K_in, Kap_in, Kbp_in, M_in, Bx_in,     \
                                        By_in, af4, bf4, biasf4, c, __wvPrGrp, \
@@ -132,6 +138,15 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
     }                                                           \
   }
 
+// Wider batches use bounded tiles rather than spilling the small-N ladder.
+#define WVSPLIT_TILE_BIGN(N, YT, UNRL) \
+  {                                    \
+    if (on_gfx1x())                     \
+      WVSPLITK_CFG(32, 16, YT, UNRL, N) \
+    else                               \
+      WVSPLITK_CFG(64, 16, YT, UNRL, N) \
+  }
+
   AT_DISPATCH_REDUCED_FLOATING_TYPES(in_b.scalar_type(), "wvSplitK", [&] {
     using fptype = typename scalar<scalar_t>::type;
     fptype* af4 = reinterpret_cast<fptype*>(in_a.data_ptr());
@@ -161,6 +176,30 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
         break;
       case 5:
         WVSPLIT_TILE(sYT, 5)
+        break;
+      case 6:
+        WVSPLIT_TILE_BIGN(6, 2, 2)
+        break;
+      case 7:
+        WVSPLIT_TILE_BIGN(7, 2, 2)
+        break;
+      case 8:
+        WVSPLIT_TILE_BIGN(8, 2, 2)
+        break;
+      case 9:
+        WVSPLIT_TILE_BIGN(9, 2, 1)
+        break;
+      case 10:
+        WVSPLIT_TILE_BIGN(10, 2, 1)
+        break;
+      case 11:
+        WVSPLIT_TILE_BIGN(11, 2, 1)
+        break;
+      case 12:
+        WVSPLIT_TILE_BIGN(12, 2, 1)
+        break;
+      case 16:
+        WVSPLIT_TILE_BIGN(16, 2, 1)
         break;
       default:
         throw std::runtime_error(

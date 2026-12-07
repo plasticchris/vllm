@@ -2089,7 +2089,41 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "wvSplitK_int4_g
         CuCount: int,
         group_size: int,
     ) -> torch.Tensor:
-        # Kernel returns {in_b.size(0), in_a.size(0)} = [num_tokens, out_features].
+        num_tokens = in_b.size(0)
+        out_features = in_a.size(0)
+        return torch.empty(
+            (num_tokens, out_features), dtype=in_b.dtype, device=in_b.device
+        )
+
+
+def wvSplitK_int8_g(
+    weight: torch.Tensor,
+    activation: torch.Tensor,
+    scale: torch.Tensor,
+    cu_count: int,
+    group_size: int,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    # NOTE: the kernel is weight-major; `weight` is the INT8 operand
+    # (in_a, [out_features, K], one signed byte per value) and `activation`
+    # is in_b ([num_tokens, K]). `scale` is fp32 [out_features, K/group_size].
+    # Returns [num_tokens, out_features].
+    return torch.ops._rocm_C.wvSplitK_int8_g(
+        weight, activation, scale, bias, cu_count, group_size
+    )
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "wvSplitK_int8_g"):
+
+    @register_fake("_rocm_C::wvSplitK_int8_g")
+    def _wvSplitK_int8_g_fake(
+        in_a: torch.Tensor,  # int8 weight [out_features, K]
+        in_b: torch.Tensor,  # activation [num_tokens, K]
+        in_scale: torch.Tensor,
+        in_bias: torch.Tensor | None,
+        CuCount: int,
+        group_size: int,
+    ) -> torch.Tensor:
         num_tokens = in_b.size(0)
         out_features = in_a.size(0)
         return torch.empty(
@@ -2118,6 +2152,38 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
         b_scale: torch.Tensor,
     ) -> torch.Tensor:
         return torch.empty((a.size(0), b_q.size(0)), dtype=a.dtype, device=a.device)
+
+def wvSplitK_int4_wmma(
+    weight: torch.Tensor,
+    activation: torch.Tensor,
+    scale: torch.Tensor,
+    group_size: int,
+    zero_points: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    # Fused int4-dequant WMMA GEMM (gfx1100 batched decode). weight is the
+    # ExLlama-shuffle int32 view [N, K//8]; activation is [M, K].
+    return torch.ops._rocm_C.wvSplitK_int4_wmma(
+        weight, activation, scale, zero_points, bias, group_size
+    )
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "wvSplitK_int4_wmma"):
+
+    @register_fake("_rocm_C::wvSplitK_int4_wmma")
+    def _wvSplitK_int4_wmma_fake(
+        weight: torch.Tensor,
+        activation: torch.Tensor,
+        scale: torch.Tensor,
+        zero_points: torch.Tensor | None,
+        bias: torch.Tensor | None,
+        group_size: int,
+    ) -> torch.Tensor:
+        return torch.empty(
+            (activation.size(0), weight.size(0)),
+            dtype=activation.dtype,
+            device=activation.device,
+        )
 
 
 def wvSplitK_int8(

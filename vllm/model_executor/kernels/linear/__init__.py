@@ -59,6 +59,9 @@ from vllm.model_executor.kernels.linear.mixed_precision.rdna3_w4a16 import (
 from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (
     RDNAHybridW4A16LinearKernel,
 )
+from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w8a16 import (
+    RDNAHybridW8A16LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.rdna_w8a16 import (
     RDNAW8A16LinearKernel,
 )
@@ -371,6 +374,10 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         TritonFp8BlockScaledMMKernel,
         TritonW4A16LinearKernel,
     },
+    "rdna_hybrid": {
+        RDNAHybridW4A16LinearKernel,
+        RDNAHybridW8A16LinearKernel,
+    },
     "deep_gemm": {
         DeepGemmFp8BlockScaledMMKernel,
         DeepGemmMxfp8BmmLinearKernel,
@@ -582,6 +589,8 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
         HummingLinearKernel,
     ],
     PlatformEnum.ROCM: [
+        RDNAHybridW8A16LinearKernel,
+        RDNAHybridW4A16LinearKernel,
         RDNA3W4A16LinearKernel,
         RDNAHybridW4A16LinearKernel,
         RDNAW8A16LinearKernel,
@@ -1545,6 +1554,7 @@ __all__ = [
     "Dynamic4bitLinearKernel",
     "ExllamaLinearKernel",
     "RDNAHybridW4A16LinearKernel",
+    "RDNAHybridW8A16LinearKernel",
     "RDNAW8A16LinearKernel",
     "MacheteLinearKernel",
     "MarlinLinearKernel",
